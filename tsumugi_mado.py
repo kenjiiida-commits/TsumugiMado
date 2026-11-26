@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "つむぎ窓"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 AUDIO_FILTER = "音声ファイル (*.mp3 *.m4a *.aac *.wav *.ogg *.flac *.opus)"
@@ -56,7 +56,22 @@ BACKGROUNDS = [
     ("ぼかした写真", "blur"), ("黒", "black"), ("白", "white"),
     ("画面いっぱいに拡大（はみ出しは切る）", "fill"),
 ]
-TRANSITIONS = [("クロスフェード（じわっと）", "fade"), ("パッと切り替え", "cut")]
+TRANSITIONS = [
+    ("クロスフェード（じわっと）", "fade"),
+    ("黒をはさむ", "dip_black"),
+    ("白をはさむ", "dip_white"),
+    ("スライド（左へ押し出す）", "slide_left"),
+    ("スライド（右へ押し出す）", "slide_right"),
+    ("スライド（上へ押し出す）", "slide_up"),
+    ("スライド（下へ押し出す）", "slide_down"),
+    ("ワイプ（左から右へ）", "wipe_lr"),
+    ("ワイプ（右から左へ）", "wipe_rl"),
+    ("円形に広がる", "circle"),
+    ("ズームしながら切り替え", "zoom"),
+    ("おまかせ（毎回変える）", "auto"),
+    ("パッと切り替え", "cut"),
+]
+AUTO_TRANSITIONS = ["fade", "slide_left", "circle", "dip_black", "wipe_lr", "zoom", "slide_up", "fade"]
 
 FONT_CANDIDATES = [
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
@@ -242,9 +257,78 @@ class ClipRenderer:
         return f
 
 
+def transition_kind(s, k):
+    """k 番目の切り替え（k 枚目→k+1 枚目）に使う効果。"""
+    if s.transition == "auto":
+        return AUTO_TRANSITIONS[k % len(AUTO_TRANSITIONS)]
+    return s.transition
+
+
+def wipe_mask(W, H, e, reverse=False):
+    """左から右へ広がる、ふちがぼやけたマスク（白い所に次の画像が出る）。"""
+    feather = max(2, W // 12)
+    pos = e * (W + feather) - feather
+    m = Image.new("L", (W, H), 0)
+    if pos > 0:
+        m.paste(255, (0, 0, min(W, int(pos)), H))
+    g = Image.linear_gradient("L").transpose(Image.Transpose.ROTATE_270).resize((feather, H))
+    m.paste(g, (int(pos), 0))
+    return ImageOps.mirror(m) if reverse else m
+
+
+def apply_transition(fa, fb, a, kind):
+    """前の画像 fa から次の画像 fb へ、進み具合 a (0〜1) で切り替える。"""
+    W, H = fa.size
+    a = min(max(a, 0.0), 1.0)
+    e = ease(a)
+    if kind in ("dip_black", "dip_white"):
+        solid = Image.new("RGB", (W, H), (0, 0, 0) if kind == "dip_black" else (255, 255, 255))
+        if a < 0.5:
+            return Image.blend(fa, solid, ease(a * 2))
+        return Image.blend(solid, fb, ease((a - 0.5) * 2))
+    if kind.startswith("slide_"):
+        out = Image.new("RGB", (W, H))
+        dx, dy = round(W * e), round(H * e)
+        if kind == "slide_left":
+            out.paste(fa, (-dx, 0)); out.paste(fb, (W - dx, 0))
+        elif kind == "slide_right":
+            out.paste(fa, (dx, 0)); out.paste(fb, (dx - W, 0))
+        elif kind == "slide_up":
+            out.paste(fa, (0, -dy)); out.paste(fb, (0, H - dy))
+        else:
+            out.paste(fa, (0, dy)); out.paste(fb, (0, dy - H))
+        return out
+    if kind in ("wipe_lr", "wipe_rl"):
+        return Image.composite(fb, fa, wipe_mask(W, H, e, kind == "wipe_rl"))
+    if kind == "circle":
+        sw, sh = max(2, W // 4), max(2, H // 4)
+        m = Image.new("L", (sw, sh), 0)
+        r = e * ((sw * sw + sh * sh) ** 0.5 / 2 + 4)
+        ImageDraw.Draw(m).ellipse([sw / 2 - r, sh / 2 - r, sw / 2 + r, sh / 2 + r], fill=255)
+        m = m.filter(ImageFilter.GaussianBlur(2)).resize((W, H), Image.Resampling.BILINEAR)
+        return Image.composite(fb, fa, m)
+    if kind == "zoom":
+        z = 1.0 + 0.35 * e
+        w, h = W / z, H / z
+        rect = ((W - w) / 2, (H - h) / 2, (W + w) / 2, (H + h) / 2)
+        za = fa.transform((W, H), Image.Transform.EXTENT, rect, Image.Resampling.BILINEAR)
+        return Image.blend(za, fb, e)
+    return Image.blend(fa, fb, a)
+
+
+def compose_frame(t, i, clips, starts, T, get, s):
+    """時刻 t の1コマを作る（i は表示中の最初の画像の番号）。"""
+    frame = get(i).frame((t - starts[i]) / clips[i].duration)
+    j = i + 1
+    if T > 0 and j < len(clips) and t >= starts[j]:
+        fj = get(j).frame((t - starts[j]) / clips[j].duration)
+        frame = apply_transition(frame, fj, (t - starts[j]) / T, transition_kind(s, i))
+    return frame
+
+
 def build_timeline(clips, s):
     T = 0.0
-    if s.transition == "fade" and len(clips) > 1:
+    if s.transition != "cut" and len(clips) > 1:
         T = min(s.transition_sec, min(c.duration for c in clips) * 0.5)
     starts, t = [], 0.0
     for c in clips:
@@ -302,12 +386,7 @@ def export_video(clips, s, out_path, progress_cb=None, is_cancelled=lambda: Fals
                 first += 1
             for k in [k for k in cache if k < first]:
                 del cache[k]
-            i = first
-            frame = get(i).frame((t - starts[i]) / clips[i].duration)
-            j = i + 1
-            if T > 0 and j < len(clips) and t >= starts[j]:
-                fj = get(j).frame((t - starts[j]) / clips[j].duration)
-                frame = Image.blend(frame, fj, min(1.0, (t - starts[j]) / T))
+            frame = compose_frame(t, first, clips, starts, T, get, s)
             if edge > 0:
                 a = min(1.0, t / edge, (total - t - 1.0 / fps) / edge)
                 if a < 1.0:
@@ -424,9 +503,9 @@ class MainWindow(QMainWindow):
         self.font_path = find_font()
         self.worker = None
         self.preview_images = {}
-        self.play_renderer = None
+        self.play_fn = None
         self.play_start = 0.0
-        self.play_duration = 4.0
+        self.play_t0 = self.play_t1 = 0.0
 
         self.preview_timer = QTimer(self, singleShot=True, interval=150)
         self.preview_timer.timeout.connect(self.update_preview)
@@ -469,9 +548,15 @@ class MainWindow(QMainWindow):
         self.preview.setMinimumSize(480, 270)
         self.preview.setStyleSheet("background:#111; color:#aaa;")
         rv.addWidget(self.preview, 1)
+        prow = QHBoxLayout()
         self.play_btn = QPushButton("▶ 動きを確認")
         self.play_btn.clicked.connect(self.toggle_play)
-        rv.addWidget(self.play_btn)
+        self.play_trans_btn = QPushButton("▶ 切り替えを確認")
+        self.play_trans_btn.setToolTip("選んだ画像から次の画像への切り替えを再生します")
+        self.play_trans_btn.clicked.connect(self.toggle_play_transition)
+        prow.addWidget(self.play_btn)
+        prow.addWidget(self.play_trans_btn)
+        rv.addLayout(prow)
 
         g1 = QGroupBox("選んだ画像の設定（複数選んで一度に変更もできます）")
         f1 = QFormLayout(g1)
@@ -539,6 +624,9 @@ class MainWindow(QMainWindow):
         for w in (self.res, self.bg):
             w.currentIndexChanged.connect(self.schedule_preview)
         self.trans.currentIndexChanged.connect(self.update_total)
+        self.trans.currentIndexChanged.connect(
+            lambda *_: self.trans_sec.setEnabled(self.trans.currentData() != "cut"))
+        self.trans.setMaxVisibleItems(len(TRANSITIONS))
         self.trans_sec.valueChanged.connect(self.update_total)
 
         self.total_label = QLabel()
@@ -727,64 +815,105 @@ class MainWindow(QMainWindow):
     def schedule_preview(self, *_):
         self.preview_timer.start()
 
-    def _preview_renderer(self):
-        row = self.list.currentRow()
+    def _selected_row(self):
         items = self.list.selectedItems()
-        if items:
-            row = self.list.row(items[0])
-        if row < 0:
-            return None, None
-        c = Clip(**self.list.item(row).data(Qt.ItemDataRole.UserRole))
-        s = self.settings()
+        return self.list.row(items[0]) if items else self.list.currentRow()
+
+    def _preview_size(self, s):
         lw, lh = max(160, self.preview.width() - 4), max(90, self.preview.height() - 4)
         sc = min(lw / s.width, lh / s.height)
-        pw, ph = max(2, int(s.width * sc)), max(2, int(s.height * sc))
+        return max(2, int(s.width * sc)), max(2, int(s.height * sc))
+
+    def _renderer_for(self, row, s):
+        c = Clip(**self.list.item(row).data(Qt.ItemDataRole.UserRole))
+        pw, ph = self._preview_size(s)
         if c.path not in self.preview_images:
             if len(self.preview_images) > 30:
                 self.preview_images.clear()
             self.preview_images[c.path] = load_image(c.path, (1200, 1200))
-        r = ClipRenderer(c, row, pw, ph, s, self.font_path,
-                         image=self.preview_images[c.path], quality=1.2)
-        return r, c
+        return ClipRenderer(c, row, pw, ph, s, self.font_path,
+                            image=self.preview_images[c.path], quality=1.2), c
 
     def update_preview(self):
-        try:
-            r, c = self._preview_renderer()
-        except Exception as e:
-            self.preview.setText(f"読み込めませんでした：\n{e}")
-            return
-        if r is None:
+        row = self._selected_row()
+        if row < 0:
             self.preview.setPixmap(QPixmap())
             self.preview.setText("画像を追加するとここに表示されます")
+            return
+        try:
+            r, _ = self._renderer_for(row, self.settings())
+        except Exception as e:
+            self.preview.setText(f"読み込めませんでした：\n{e}")
             return
         self.preview.setPixmap(pil_to_pixmap(r.frame(0.5)))
 
     def toggle_play(self):
+        """選んだ画像の動きを再生する。"""
         if self.play_timer.isActive():
             self.stop_play()
             return
+        row = self._selected_row()
+        if row < 0:
+            return
         try:
-            r, c = self._preview_renderer()
+            r, c = self._renderer_for(row, self.settings())
         except Exception:
             return
-        if r is None:
+        self._start_play(lambda t: r.frame(t / c.duration), 0.0, c.duration, self.play_btn)
+
+    def toggle_play_transition(self):
+        """選んだ画像から次の画像への切り替えを再生する。"""
+        if self.play_timer.isActive():
+            self.stop_play()
             return
-        self.play_renderer, self.play_duration = r, c.duration
+        n = self.list.count()
+        row = self._selected_row()
+        if n < 2 or row < 0:
+            QMessageBox.information(self, APP_NAME, "切り替えを確認するには、画像を2枚以上追加してください。")
+            return
+        i = min(row, n - 2)
+        s = self.settings()
+        all_clips = self.clips()
+        _, T, _ = build_timeline(all_clips, s)
+        try:
+            ra, ca = self._renderer_for(i, s)
+            rb, cb = self._renderer_for(i + 1, s)
+        except Exception:
+            return
+        starts = [0.0, ca.duration - T]
+        rs = {0: ra, 1: rb}
+
+        # おまかせのときも、書き出しと同じ効果になるよう i 番目として扱う
+        def fn(t):
+            if T > 0 and t >= starts[1]:
+                fa = ra.frame(t / ca.duration)
+                fb = rb.frame((t - starts[1]) / cb.duration)
+                return apply_transition(fa, fb, (t - starts[1]) / T, transition_kind(s, i))
+            if t >= starts[1]:
+                return rb.frame((t - starts[1]) / cb.duration)
+            return ra.frame(t / ca.duration)
+        t0 = max(0.0, starts[1] - 1.0)
+        t1 = min(starts[1] + cb.duration, starts[1] + T + 1.0)
+        self._start_play(fn, t0, t1, self.play_trans_btn)
+
+    def _start_play(self, fn, t0, t1, btn):
+        self.play_fn, self.play_t0, self.play_t1 = fn, t0, t1
         self.play_start = time.time()
-        self.play_btn.setText("■ 止める")
+        btn.setText("■ 止める")
         self.play_timer.start()
 
     def _play_step(self):
-        p = (time.time() - self.play_start) / self.play_duration
-        if p >= 1.0:
-            self.preview.setPixmap(pil_to_pixmap(self.play_renderer.frame(1.0)))
+        t = self.play_t0 + (time.time() - self.play_start)
+        if t >= self.play_t1:
+            self.preview.setPixmap(pil_to_pixmap(self.play_fn(self.play_t1 - 1e-3)))
             self.stop_play()
             return
-        self.preview.setPixmap(pil_to_pixmap(self.play_renderer.frame(p)))
+        self.preview.setPixmap(pil_to_pixmap(self.play_fn(t)))
 
     def stop_play(self):
         self.play_timer.stop()
         self.play_btn.setText("▶ 動きを確認")
+        self.play_trans_btn.setText("▶ 切り替えを確認")
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
