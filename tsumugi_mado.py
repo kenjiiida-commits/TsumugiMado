@@ -1,0 +1,938 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+つむぎ窓 (Tsumugi-mado)
+写真やイラストをつなげて、ゆっくり動くスライドショー動画（MP4）を作るソフト。
+
+必要なもの（Ubuntu）:
+    sudo apt install ffmpeg python3-pil fonts-noto-cjk
+    PySide6（これまでのアプリと同じもの）
+
+License: MIT
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, asdict
+
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QIcon, QImage, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
+    QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QProgressBar,
+    QPushButton, QSplitter, QVBoxLayout, QWidget,
+)
+
+APP_NAME = "つむぎ窓"
+VERSION = "0.1.0"
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+AUDIO_FILTER = "音声ファイル (*.mp3 *.m4a *.aac *.wav *.ogg *.flac *.opus)"
+
+RESOLUTIONS = [
+    ("横長 フルHD（1920×1080）", 1920, 1080),
+    ("横長 HD（1280×720）", 1280, 720),
+    ("縦長 スマホ向け（1080×1920）", 1080, 1920),
+    ("正方形（1080×1080）", 1080, 1080),
+]
+FPS_CHOICES = [("ふつう（30コマ/秒）", 30), ("映画風（24コマ/秒）", 24), ("なめらか（60コマ/秒）", 60)]
+MOTIONS = [
+    ("おまかせ", "auto"), ("動かさない", "none"),
+    ("ズームイン（近づく）", "zoom_in"), ("ズームアウト（離れる）", "zoom_out"),
+    ("左から右へ", "pan_lr"), ("右から左へ", "pan_rl"),
+    ("上から下へ", "pan_tb"), ("下から上へ", "pan_bt"),
+]
+MOTION_LABEL = {k: v for v, k in MOTIONS}
+AUTO_CHOICES = ["zoom_in", "pan_lr", "zoom_out", "pan_rl", "zoom_in", "pan_bt"]
+BACKGROUNDS = [
+    ("ぼかした写真", "blur"), ("黒", "black"), ("白", "white"),
+    ("画面いっぱいに拡大（はみ出しは切る）", "fill"),
+]
+TRANSITIONS = [("クロスフェード（じわっと）", "fade"), ("パッと切り替え", "cut")]
+
+FONT_CANDIDATES = [
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf",
+    "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+]
+
+ZOOM = 1.15      # ズーム・パンの強さ（1.15 = 15%）
+QUALITY = 1.5    # 動かしてもぼやけないよう、内部で大きめに描く倍率
+
+
+# ---------------------------------------------------------------- データ
+
+@dataclass
+class Clip:
+    path: str
+    duration: float = 4.0
+    motion: str = "auto"
+    caption: str = ""
+
+
+@dataclass
+class Settings:
+    width: int = 1920
+    height: int = 1080
+    fps: int = 30
+    transition: str = "fade"
+    transition_sec: float = 1.0
+    background: str = "blur"
+    fade_edges: bool = True
+    bgm: str = ""
+
+
+def find_font():
+    for p in FONT_CANDIDATES:
+        if os.path.exists(p):
+            return p
+    try:
+        out = subprocess.run(["fc-match", "-f", "%{file}", "sans:lang=ja"],
+                             capture_output=True, text=True, timeout=5).stdout
+        if out and os.path.exists(out):
+            return out
+    except Exception:
+        pass
+    return None
+
+
+# ---------------------------------------------------------------- 描画
+
+def load_image(path, need=None):
+    """画像を読み込む。スマホ写真の向き（EXIF）を直し、透明部分は白にする。"""
+    im = Image.open(path)
+    if need and im.format == "JPEG":
+        side = max(need)
+        im.draft("RGB", (side, side))   # 大きな写真を速く読む
+    im = ImageOps.exif_transpose(im)
+    if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+        im = im.convert("RGBA")
+        bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+        bg.alpha_composite(im)
+        im = bg.convert("RGB")
+    else:
+        im = im.convert("RGB")
+    if need:
+        side = max(need) * 2
+        if max(im.size) > side:
+            im.thumbnail((side, side), Image.Resampling.LANCZOS)
+    return im
+
+
+def make_canvas(im, cw, ch, background):
+    """画像を出力の縦横比のキャンバスに配置する。"""
+    if background == "fill":
+        return ImageOps.fit(im, (cw, ch), Image.Resampling.LANCZOS)
+    scale = min(cw / im.width, ch / im.height)
+    fw, fh = max(1, round(im.width * scale)), max(1, round(im.height * scale))
+    fg = im.resize((fw, fh), Image.Resampling.LANCZOS)
+    if background == "blur":
+        small = ImageOps.fit(im, (max(1, cw // 10), max(1, ch // 10)), Image.Resampling.BILINEAR)
+        bg = small.filter(ImageFilter.GaussianBlur(5)).resize((cw, ch), Image.Resampling.BILINEAR)
+        bg = Image.blend(bg, Image.new("RGB", (cw, ch), (0, 0, 0)), 0.35)
+    elif background == "white":
+        bg = Image.new("RGB", (cw, ch), (255, 255, 255))
+    else:
+        bg = Image.new("RGB", (cw, ch), (0, 0, 0))
+    bg.paste(fg, ((cw - fw) // 2, (ch - fh) // 2))
+    return bg
+
+
+def ease(p):
+    p = min(max(p, 0.0), 1.0)
+    return p * p * (3 - 2 * p)
+
+
+def motion_rect(motion, p, cw, ch):
+    """進み具合 p (0〜1) のときに切り出す範囲（小数OK＝なめらか）。"""
+    p = ease(p)
+    z, fx, fy = ZOOM, 0.5, 0.5
+    if motion == "none":
+        z = 1.0
+    elif motion == "zoom_in":
+        z = 1.0 + (ZOOM - 1.0) * p
+    elif motion == "zoom_out":
+        z = ZOOM - (ZOOM - 1.0) * p
+    elif motion == "pan_lr":
+        fx = p
+    elif motion == "pan_rl":
+        fx = 1 - p
+    elif motion == "pan_tb":
+        fy = p
+    elif motion == "pan_bt":
+        fy = 1 - p
+    w, h = cw / z, ch / z
+    x0, y0 = (cw - w) * fx, (ch - h) * fy
+    return (x0, y0, x0 + w, y0 + h)
+
+
+def wrap_text(text, font, draw, max_w):
+    lines = []
+    for para in text.replace("／", "\n").split("\n"):
+        cur = ""
+        for chch in para:
+            if draw.textlength(cur + chch, font=font) > max_w and cur:
+                lines.append(cur)
+                cur = chch
+            else:
+                cur += chch
+        lines.append(cur)
+    return [l for l in lines if l.strip()] or [""]
+
+
+def make_caption(text, W, H, font_path):
+    """字幕（画面下の帯）を作る。返り値は (画像, 貼る位置)。"""
+    if not text.strip():
+        return None
+    size = max(16, int(min(W, H) * 0.055))
+    try:
+        font = ImageFont.truetype(font_path, size) if font_path else ImageFont.load_default()
+    except Exception:
+        font = ImageFont.load_default()
+    tmp = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    lines = wrap_text(text, font, tmp, W * 0.88)
+    line_h = int(size * 1.4)
+    pad = int(size * 0.5)
+    band_h = line_h * len(lines) + pad * 2
+    ov = Image.new("RGBA", (W, band_h), (0, 0, 0, 120))
+    d = ImageDraw.Draw(ov)
+    y = pad
+    for line in lines:
+        tw = d.textlength(line, font=font)
+        x = (W - tw) / 2
+        d.text((x + 2, y + 2), line, font=font, fill=(0, 0, 0, 220))
+        d.text((x, y), line, font=font, fill=(255, 255, 255, 255))
+        y += line_h
+    top = H - band_h - int(H * 0.05)
+    return ov, (0, top)
+
+
+class ClipRenderer:
+    """1枚の画像を、時間に合わせて動かしながら描く。"""
+
+    def __init__(self, clip, index, W, H, settings, font_path, image=None, quality=QUALITY):
+        self.W, self.H = W, H
+        self.cw, self.ch = round(W * quality), round(H * quality)
+        im = image if image is not None else load_image(clip.path, (self.cw, self.ch))
+        self.canvas = make_canvas(im, self.cw, self.ch, settings.background)
+        m = clip.motion
+        if m == "auto":
+            m = AUTO_CHOICES[index % len(AUTO_CHOICES)]
+        self.motion = m
+        self.caption = make_caption(clip.caption, W, H, font_path)
+
+    def frame(self, p):
+        rect = motion_rect(self.motion, p, self.cw, self.ch)
+        f = self.canvas.transform((self.W, self.H), Image.Transform.EXTENT, rect,
+                                  Image.Resampling.BILINEAR)
+        if self.caption:
+            ov, pos = self.caption
+            f.paste(ov, pos, ov)
+        return f
+
+
+def build_timeline(clips, s):
+    T = 0.0
+    if s.transition == "fade" and len(clips) > 1:
+        T = min(s.transition_sec, min(c.duration for c in clips) * 0.5)
+    starts, t = [], 0.0
+    for c in clips:
+        starts.append(t)
+        t += c.duration - T
+    return starts, T, t + T
+
+
+def export_video(clips, s, out_path, progress_cb=None, is_cancelled=lambda: False):
+    """動画を書き出す本体（GUIなしでも使える）。"""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg が見つかりません。\nsudo apt install ffmpeg でインストールしてください。")
+    if not clips:
+        raise RuntimeError("画像がありません。")
+
+    W, H, fps = s.width, s.height, s.fps
+    starts, T, total = build_timeline(clips, s)
+    nframes = max(1, int(round(total * fps)))
+    font_path = find_font()
+
+    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+           "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "-"]
+    if s.bgm:
+        cmd += ["-stream_loop", "-1", "-i", s.bgm]
+    cmd += ["-map", "0:v"]
+    if s.bgm:
+        cmd += ["-map", "1:a:0"]
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
+    if s.bgm:
+        fade_st = max(0.0, total - 2.0)
+        cmd += ["-c:a", "aac", "-b:a", "192k",
+                "-af", f"afade=t=in:d=0.5,afade=t=out:st={fade_st:.3f}:d=2"]
+    cmd += ["-t", f"{total:.3f}", "-movflags", "+faststart", out_path]
+
+    log = tempfile.TemporaryFile()
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log)
+    cache = {}
+    black = Image.new("RGB", (W, H), (0, 0, 0))
+    edge = min(0.7, total / 4) if s.fade_edges else 0.0
+    t0 = time.time()
+    first = 0
+
+    def get(i):
+        if i not in cache:
+            cache[i] = ClipRenderer(clips[i], i, W, H, s, font_path)
+        return cache[i]
+
+    try:
+        for f in range(nframes):
+            if is_cancelled():
+                raise InterruptedError()
+            t = f / fps
+            while first < len(clips) - 1 and t >= starts[first] + clips[first].duration:
+                first += 1
+            for k in [k for k in cache if k < first]:
+                del cache[k]
+            i = first
+            frame = get(i).frame((t - starts[i]) / clips[i].duration)
+            j = i + 1
+            if T > 0 and j < len(clips) and t >= starts[j]:
+                fj = get(j).frame((t - starts[j]) / clips[j].duration)
+                frame = Image.blend(frame, fj, min(1.0, (t - starts[j]) / T))
+            if edge > 0:
+                a = min(1.0, t / edge, (total - t - 1.0 / fps) / edge)
+                if a < 1.0:
+                    frame = Image.blend(black, frame, max(0.0, a))
+            try:
+                proc.stdin.write(frame.tobytes())
+            except BrokenPipeError:
+                break
+            if progress_cb and (f % 5 == 0 or f == nframes - 1):
+                el = time.time() - t0
+                remain = el / (f + 1) * (nframes - f - 1)
+                progress_cb(int((f + 1) * 100 / nframes), remain)
+        proc.stdin.close()
+        rc = proc.wait()
+        if rc != 0:
+            log.seek(0)
+            msg = log.read().decode("utf-8", "replace")[-1500:]
+            raise RuntimeError(f"ffmpeg でエラーが出ました:\n{msg}")
+    except InterruptedError:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        proc.kill()
+        proc.wait()
+        if os.path.exists(out_path):
+            os.remove(out_path)
+        raise
+    finally:
+        log.close()
+    return total
+
+
+# ---------------------------------------------------------------- GUI 部品
+
+def pil_to_pixmap(im):
+    im = im.convert("RGB")
+    qimg = QImage(im.tobytes(), im.width, im.height, im.width * 3, QImage.Format.Format_RGB888)
+    return QPixmap.fromImage(qimg.copy())
+
+
+def fmt_time(sec):
+    sec = int(round(sec))
+    return f"{sec // 60}分{sec % 60:02d}秒"
+
+
+class ExportWorker(QThread):
+    progress = Signal(int, float)
+    done = Signal(str, float)
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, clips, settings, out_path):
+        super().__init__()
+        self.clips, self.settings, self.out_path = clips, settings, out_path
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            total = export_video(self.clips, self.settings, self.out_path,
+                                 lambda p, r: self.progress.emit(p, r), lambda: self._cancel)
+            self.done.emit(self.out_path, total)
+        except InterruptedError:
+            self.cancelled.emit()
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class ImageList(QListWidget):
+    files_dropped = Signal(list)
+
+    def __init__(self):
+        super().__init__()
+        self.setIconSize(QSize(112, 70))
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setAcceptDrops(True)
+        self.setSpacing(2)
+
+    def _external(self, e):
+        return e.mimeData().hasUrls() and e.source() is not self
+
+    def dragEnterEvent(self, e):
+        if self._external(e):
+            e.acceptProposedAction()
+        else:
+            super().dragEnterEvent(e)
+
+    def dragMoveEvent(self, e):
+        if self._external(e):
+            e.acceptProposedAction()
+        else:
+            super().dragMoveEvent(e)
+
+    def dropEvent(self, e):
+        if self._external(e):
+            self.files_dropped.emit([u.toLocalFile() for u in e.mimeData().urls()])
+            e.acceptProposedAction()
+        else:
+            super().dropEvent(e)
+
+
+# ---------------------------------------------------------------- メイン画面
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"{APP_NAME} v{VERSION}")
+        self.resize(1200, 780)
+        self.font_path = find_font()
+        self.worker = None
+        self.preview_images = {}
+        self.play_renderer = None
+        self.play_start = 0.0
+        self.play_duration = 4.0
+
+        self.preview_timer = QTimer(self, singleShot=True, interval=150)
+        self.preview_timer.timeout.connect(self.update_preview)
+        self.play_timer = QTimer(self, interval=50)
+        self.play_timer.timeout.connect(self._play_step)
+
+        self._build_ui()
+        self._build_menu()
+        self.update_total()
+
+    # ---- 画面づくり
+    def _build_ui(self):
+        split = QSplitter()
+        self.setCentralWidget(split)
+
+        # 左：画像リスト
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        lv.addWidget(QLabel("画像（ドラッグで並べ替え／ファイルやフォルダをここにドロップで追加）"))
+        self.list = ImageList()
+        self.list.files_dropped.connect(self.add_files)
+        self.list.itemSelectionChanged.connect(self.on_selection_changed)
+        self.list.model().rowsMoved.connect(lambda *a: (self.schedule_preview(), self.update_total()))
+        lv.addWidget(self.list)
+        row = QHBoxLayout()
+        for text, fn in [("＋ 画像を追加", self.choose_files), ("削除", self.remove_selected),
+                         ("↑", lambda: self.move_selected(-1)), ("↓", lambda: self.move_selected(1)),
+                         ("名前順", self.sort_by_name)]:
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        lv.addLayout(row)
+        split.addWidget(left)
+
+        # 右：プレビューと設定
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        self.preview = QLabel("画像を追加するとここに表示されます")
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setMinimumSize(480, 270)
+        self.preview.setStyleSheet("background:#111; color:#aaa;")
+        rv.addWidget(self.preview, 1)
+        self.play_btn = QPushButton("▶ 動きを確認")
+        self.play_btn.clicked.connect(self.toggle_play)
+        rv.addWidget(self.play_btn)
+
+        g1 = QGroupBox("選んだ画像の設定（複数選んで一度に変更もできます）")
+        f1 = QFormLayout(g1)
+        self.dur = QDoubleSpinBox()
+        self.dur.setRange(1.0, 60.0)
+        self.dur.setSingleStep(0.5)
+        self.dur.setSuffix(" 秒")
+        self.dur.setValue(4.0)
+        self.dur.valueChanged.connect(self.on_clip_edit)
+        self.motion = QComboBox()
+        for label, key in MOTIONS:
+            self.motion.addItem(label, key)
+        self.motion.currentIndexChanged.connect(self.on_clip_edit)
+        self.caption = QLineEdit()
+        self.caption.setPlaceholderText("字幕（空なら表示しない。「／」で改行）")
+        self.caption.textChanged.connect(self.on_clip_edit)
+        apply_all = QPushButton("この秒数と動きを全部の画像に適用")
+        apply_all.clicked.connect(self.apply_all)
+        f1.addRow("表示する長さ", self.dur)
+        f1.addRow("動き", self.motion)
+        f1.addRow("字幕", self.caption)
+        f1.addRow(apply_all)
+        rv.addWidget(g1)
+
+        g2 = QGroupBox("動画全体の設定")
+        f2 = QFormLayout(g2)
+        self.res = QComboBox()
+        for label, w, h in RESOLUTIONS:
+            self.res.addItem(label, (w, h))
+        self.fps = QComboBox()
+        for label, v in FPS_CHOICES:
+            self.fps.addItem(label, v)
+        self.trans = QComboBox()
+        for label, key in TRANSITIONS:
+            self.trans.addItem(label, key)
+        self.trans_sec = QDoubleSpinBox()
+        self.trans_sec.setRange(0.2, 3.0)
+        self.trans_sec.setSingleStep(0.1)
+        self.trans_sec.setValue(1.0)
+        self.trans_sec.setSuffix(" 秒")
+        self.bg = QComboBox()
+        for label, key in BACKGROUNDS:
+            self.bg.addItem(label, key)
+        self.fade_edges = QCheckBox("最初と最後を黒からフェード")
+        self.fade_edges.setChecked(True)
+        bgm_row = QHBoxLayout()
+        self.bgm = QLineEdit()
+        self.bgm.setReadOnly(True)
+        self.bgm.setPlaceholderText("なし")
+        b1 = QPushButton("選ぶ…")
+        b1.clicked.connect(self.choose_bgm)
+        b2 = QPushButton("外す")
+        b2.clicked.connect(lambda: self.bgm.clear())
+        bgm_row.addWidget(self.bgm, 1)
+        bgm_row.addWidget(b1)
+        bgm_row.addWidget(b2)
+        f2.addRow("画面サイズ", self.res)
+        f2.addRow("なめらかさ", self.fps)
+        f2.addRow("切り替え方", self.trans)
+        f2.addRow("切り替えの長さ", self.trans_sec)
+        f2.addRow("余白の背景", self.bg)
+        f2.addRow("", self.fade_edges)
+        f2.addRow("BGM", bgm_row)
+        rv.addWidget(g2)
+        for w in (self.res, self.bg):
+            w.currentIndexChanged.connect(self.schedule_preview)
+        self.trans.currentIndexChanged.connect(self.update_total)
+        self.trans_sec.valueChanged.connect(self.update_total)
+
+        self.total_label = QLabel()
+        rv.addWidget(self.total_label)
+        er = QHBoxLayout()
+        self.export_btn = QPushButton("🎬 動画を書き出す")
+        self.export_btn.setMinimumHeight(40)
+        self.export_btn.clicked.connect(self.export)
+        self.cancel_btn = QPushButton("中止")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self.cancel_export)
+        er.addWidget(self.export_btn, 1)
+        er.addWidget(self.cancel_btn)
+        rv.addLayout(er)
+        self.progress = QProgressBar()
+        self.progress.setValue(0)
+        rv.addWidget(self.progress)
+        self.status = QLabel("")
+        rv.addWidget(self.status)
+
+        split.addWidget(right)
+        split.setSizes([480, 720])
+        self.editors = [self.dur, self.motion, self.caption]
+        self.set_editors_enabled(False)
+
+    def _build_menu(self):
+        m = self.menuBar().addMenu("ファイル")
+        for text, fn, key in [("画像を追加…", self.choose_files, "Ctrl+O"),
+                              ("プロジェクトを開く…", self.open_project, "Ctrl+Shift+O"),
+                              ("プロジェクトを保存…", self.save_project, "Ctrl+S"),
+                              ("動画を書き出す…", self.export, "Ctrl+E"),
+                              ("終了", self.close, "Ctrl+Q")]:
+            a = QAction(text, self)
+            a.setShortcut(key)
+            a.triggered.connect(fn)
+            m.addAction(a)
+        h = self.menuBar().addMenu("ヘルプ")
+        a = QAction("このソフトについて", self)
+        a.triggered.connect(lambda: QMessageBox.about(
+            self, APP_NAME,
+            f"<b>{APP_NAME}</b> v{VERSION}<br>写真やイラストからスライドショー動画を作ります。<br>"
+            "動画の書き出しには ffmpeg を使っています。<br>License: MIT"))
+        h.addAction(a)
+
+    # ---- 画像リスト
+    def _item_text(self, c):
+        name = os.path.basename(c.path)
+        sub = f"{c.duration:g}秒・{MOTION_LABEL.get(c.motion, c.motion)}"
+        if c.caption:
+            sub += f"・「{c.caption[:12]}」"
+        return f"{name}\n{sub}"
+
+    def _thumb(self, path):
+        try:
+            im = load_image(path, (120, 120))
+            im.thumbnail((224, 140))
+            return QIcon(pil_to_pixmap(im))
+        except Exception:
+            return QIcon()
+
+    def _add_clip(self, c):
+        it = QListWidgetItem(self._thumb(c.path), self._item_text(c))
+        it.setData(Qt.ItemDataRole.UserRole, asdict(c))
+        it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsDropEnabled)
+        self.list.addItem(it)
+
+    def add_files(self, paths):
+        files = []
+        for p in paths:
+            if os.path.isdir(p):
+                for n in sorted(os.listdir(p)):
+                    files.append(os.path.join(p, n))
+            else:
+                files.append(p)
+        files = [f for f in files if os.path.splitext(f)[1].lower() in IMAGE_EXTS]
+        if not files:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for f in files:
+                self._add_clip(Clip(path=f, duration=self.dur.value()))
+                QApplication.processEvents()
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not self.list.selectedItems():
+            self.list.setCurrentRow(0)
+        self.update_total()
+
+    def choose_files(self):
+        exts = " ".join(f"*{e}" for e in sorted(IMAGE_EXTS))
+        files, _ = QFileDialog.getOpenFileNames(self, "画像を選ぶ", os.path.expanduser("~/Pictures"),
+                                                f"画像 ({exts} {exts.upper()})")
+        self.add_files(files)
+
+    def remove_selected(self):
+        for it in self.list.selectedItems():
+            self.list.takeItem(self.list.row(it))
+        self.update_total()
+        self.schedule_preview()
+
+    def move_selected(self, d):
+        row = self.list.currentRow()
+        new = row + d
+        if row < 0 or not (0 <= new < self.list.count()):
+            return
+        it = self.list.takeItem(row)
+        self.list.insertItem(new, it)
+        self.list.setCurrentRow(new)
+
+    def sort_by_name(self):
+        clips = sorted(self.clips(), key=lambda c: os.path.basename(c.path).lower())
+        self.list.clear()
+        for c in clips:
+            self._add_clip(c)
+        self.update_total()
+
+    def clips(self):
+        return [Clip(**self.list.item(i).data(Qt.ItemDataRole.UserRole)) for i in range(self.list.count())]
+
+    def settings(self):
+        w, h = self.res.currentData()
+        return Settings(width=w, height=h, fps=self.fps.currentData(),
+                        transition=self.trans.currentData(), transition_sec=self.trans_sec.value(),
+                        background=self.bg.currentData(), fade_edges=self.fade_edges.isChecked(),
+                        bgm=self.bgm.text())
+
+    # ---- 画像ごとの設定
+    def set_editors_enabled(self, on):
+        for w in self.editors:
+            w.setEnabled(on)
+
+    def on_selection_changed(self):
+        items = self.list.selectedItems()
+        self.set_editors_enabled(bool(items))
+        if items:
+            c = Clip(**items[0].data(Qt.ItemDataRole.UserRole))
+            for w in self.editors:
+                w.blockSignals(True)
+            self.dur.setValue(c.duration)
+            self.motion.setCurrentIndex(max(0, self.motion.findData(c.motion)))
+            self.caption.setText(c.caption)
+            for w in self.editors:
+                w.blockSignals(False)
+        self.stop_play()
+        self.schedule_preview()
+
+    def on_clip_edit(self, *_):
+        sender = self.sender()
+        for it in self.list.selectedItems():
+            d = it.data(Qt.ItemDataRole.UserRole)
+            if sender is self.dur:
+                d["duration"] = self.dur.value()
+            elif sender is self.motion:
+                d["motion"] = self.motion.currentData()
+            elif sender is self.caption:
+                d["caption"] = self.caption.text()
+            it.setData(Qt.ItemDataRole.UserRole, d)
+            it.setText(self._item_text(Clip(**d)))
+        self.update_total()
+        self.schedule_preview()
+
+    def apply_all(self):
+        for i in range(self.list.count()):
+            it = self.list.item(i)
+            d = it.data(Qt.ItemDataRole.UserRole)
+            d["duration"] = self.dur.value()
+            d["motion"] = self.motion.currentData()
+            it.setData(Qt.ItemDataRole.UserRole, d)
+            it.setText(self._item_text(Clip(**d)))
+        self.update_total()
+
+    def update_total(self, *_):
+        clips = self.clips()
+        if not clips:
+            self.total_label.setText("動画の長さ：—")
+            return
+        _, _, total = build_timeline(clips, self.settings())
+        self.total_label.setText(f"動画の長さ：{fmt_time(total)}（画像 {len(clips)} 枚）")
+
+    def choose_bgm(self):
+        f, _ = QFileDialog.getOpenFileName(self, "BGMを選ぶ", os.path.expanduser("~/Music"), AUDIO_FILTER)
+        if f:
+            self.bgm.setText(f)
+
+    # ---- プレビュー
+    def schedule_preview(self, *_):
+        self.preview_timer.start()
+
+    def _preview_renderer(self):
+        row = self.list.currentRow()
+        items = self.list.selectedItems()
+        if items:
+            row = self.list.row(items[0])
+        if row < 0:
+            return None, None
+        c = Clip(**self.list.item(row).data(Qt.ItemDataRole.UserRole))
+        s = self.settings()
+        lw, lh = max(160, self.preview.width() - 4), max(90, self.preview.height() - 4)
+        sc = min(lw / s.width, lh / s.height)
+        pw, ph = max(2, int(s.width * sc)), max(2, int(s.height * sc))
+        if c.path not in self.preview_images:
+            if len(self.preview_images) > 30:
+                self.preview_images.clear()
+            self.preview_images[c.path] = load_image(c.path, (1200, 1200))
+        r = ClipRenderer(c, row, pw, ph, s, self.font_path,
+                         image=self.preview_images[c.path], quality=1.2)
+        return r, c
+
+    def update_preview(self):
+        try:
+            r, c = self._preview_renderer()
+        except Exception as e:
+            self.preview.setText(f"読み込めませんでした：\n{e}")
+            return
+        if r is None:
+            self.preview.setPixmap(QPixmap())
+            self.preview.setText("画像を追加するとここに表示されます")
+            return
+        self.preview.setPixmap(pil_to_pixmap(r.frame(0.5)))
+
+    def toggle_play(self):
+        if self.play_timer.isActive():
+            self.stop_play()
+            return
+        try:
+            r, c = self._preview_renderer()
+        except Exception:
+            return
+        if r is None:
+            return
+        self.play_renderer, self.play_duration = r, c.duration
+        self.play_start = time.time()
+        self.play_btn.setText("■ 止める")
+        self.play_timer.start()
+
+    def _play_step(self):
+        p = (time.time() - self.play_start) / self.play_duration
+        if p >= 1.0:
+            self.preview.setPixmap(pil_to_pixmap(self.play_renderer.frame(1.0)))
+            self.stop_play()
+            return
+        self.preview.setPixmap(pil_to_pixmap(self.play_renderer.frame(p)))
+
+    def stop_play(self):
+        self.play_timer.stop()
+        self.play_btn.setText("▶ 動きを確認")
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.schedule_preview()
+
+    # ---- 書き出し
+    def export(self):
+        if self.worker:
+            return
+        clips = self.clips()
+        if not clips:
+            QMessageBox.information(self, APP_NAME, "先に画像を追加してください。")
+            return
+        if not shutil.which("ffmpeg"):
+            QMessageBox.warning(self, APP_NAME, "ffmpeg が見つかりません。\n端末で次を実行してください：\n\nsudo apt install ffmpeg")
+            return
+        folder = os.path.expanduser("~/Videos")
+        if not os.path.isdir(folder):
+            folder = os.path.expanduser("~")
+        name = time.strftime("tsumugi_%Y%m%d_%H%M%S.mp4")
+        out, _ = QFileDialog.getSaveFileName(self, "保存先", os.path.join(folder, name), "MP4動画 (*.mp4)")
+        if not out:
+            return
+        if not out.lower().endswith(".mp4"):
+            out += ".mp4"
+        self.stop_play()
+        self.worker = ExportWorker(clips, self.settings(), out)
+        self.worker.progress.connect(self.on_progress)
+        self.worker.done.connect(self.on_done)
+        self.worker.failed.connect(self.on_failed)
+        self.worker.cancelled.connect(self.on_cancelled)
+        self.worker.finished.connect(self.on_worker_finished)
+        self.export_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
+        self.progress.setValue(0)
+        self.status.setText("書き出し中…")
+        self.worker.start()
+
+    def cancel_export(self):
+        if self.worker:
+            self.worker.cancel()
+            self.status.setText("中止しています…")
+
+    def on_progress(self, pct, remain):
+        self.progress.setValue(pct)
+        self.status.setText(f"書き出し中… {pct}%（残り およそ {fmt_time(remain)}）")
+
+    def on_done(self, path, total):
+        self.progress.setValue(100)
+        self.status.setText(f"できました：{path}")
+        box = QMessageBox(self)
+        box.setWindowTitle(APP_NAME)
+        box.setText(f"動画ができました（{fmt_time(total)}）。\n{path}")
+        play = box.addButton("再生する", QMessageBox.ButtonRole.AcceptRole)
+        folder = box.addButton("フォルダを開く", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("閉じる", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is play:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        elif box.clickedButton() is folder:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(path)))
+
+    def on_failed(self, msg):
+        self.status.setText("失敗しました")
+        QMessageBox.warning(self, APP_NAME, f"書き出しに失敗しました。\n\n{msg}")
+
+    def on_cancelled(self):
+        self.progress.setValue(0)
+        self.status.setText("中止しました")
+
+    def on_worker_finished(self):
+        self.worker = None
+        self.export_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
+
+    # ---- プロジェクト保存
+    def save_project(self):
+        f, _ = QFileDialog.getSaveFileName(self, "プロジェクトを保存", os.path.expanduser("~/tsumugi_project.json"),
+                                           "つむぎ窓プロジェクト (*.json)")
+        if not f:
+            return
+        data = {"app": APP_NAME, "version": VERSION,
+                "settings": asdict(self.settings()), "clips": [asdict(c) for c in self.clips()]}
+        with open(f, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False, indent=2)
+        self.status.setText(f"保存しました：{f}")
+
+    def open_project(self):
+        f, _ = QFileDialog.getOpenFileName(self, "プロジェクトを開く", os.path.expanduser("~"),
+                                           "つむぎ窓プロジェクト (*.json)")
+        if not f:
+            return
+        try:
+            with open(f, encoding="utf-8") as fp:
+                data = json.load(fp)
+            s = Settings(**data.get("settings", {}))
+            clips = [Clip(**c) for c in data.get("clips", [])]
+        except Exception as e:
+            QMessageBox.warning(self, APP_NAME, f"開けませんでした：\n{e}")
+            return
+        missing = [c.path for c in clips if not os.path.exists(c.path)]
+        clips = [c for c in clips if os.path.exists(c.path)]
+        self.list.clear()
+        for c in clips:
+            self._add_clip(c)
+        for combo, val in [(self.res, (s.width, s.height)), (self.fps, s.fps),
+                           (self.trans, s.transition), (self.bg, s.background)]:
+            i = combo.findData(val)
+            if i >= 0:
+                combo.setCurrentIndex(i)
+        self.trans_sec.setValue(s.transition_sec)
+        self.fade_edges.setChecked(s.fade_edges)
+        self.bgm.setText(s.bgm if s.bgm and os.path.exists(s.bgm) else "")
+        if clips:
+            self.list.setCurrentRow(0)
+        self.update_total()
+        if missing:
+            QMessageBox.information(self, APP_NAME, "見つからない画像がありました：\n" + "\n".join(missing[:10]))
+
+    def closeEvent(self, e):
+        if self.worker:
+            if QMessageBox.question(self, APP_NAME, "書き出し中です。中止して終了しますか？") != QMessageBox.StandardButton.Yes:
+                e.ignore()
+                return
+            self.worker.cancel()
+            self.worker.wait(5000)
+        e.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setDesktopFileName("tsumugi-mado")
+    here = os.path.dirname(os.path.abspath(__file__))
+    icon = QIcon()
+    for s in (48, 64, 128, 256):
+        for p in (os.path.join(here, "icons", f"tsumugi-mado-{s}.png"),
+                  f"/usr/share/icons/hicolor/{s}x{s}/apps/tsumugi-mado.png"):
+            if os.path.exists(p):
+                icon.addFile(p, QSize(s, s))
+                break
+    app.setWindowIcon(QIcon.fromTheme("tsumugi-mado", icon))
+    w = MainWindow()
+    w.show()
+    if len(sys.argv) > 1:
+        w.add_files(sys.argv[1:])
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
