@@ -35,9 +35,11 @@ Depends: python3 (>= 3.10), python3-pil, python3-pyside6.qtcore, python3-pyside6
 Recommends: fonts-noto-cjk
 Maintainer: Kenji Iida <kenjiiida-commits@users.noreply.github.com>
 Homepage: https://github.com/kenjiiida-commits/TsumugiMado
-Description: 写真やイラストからスライドショー動画を作るソフト
- つむぎ窓（Tsumugi-mado）は、写真やイラストを並べて、ズームや移動の
- 動き、クロスフェード、字幕、BGM を付けた MP4 動画を書き出します。
+Description: Make slideshow videos from photos and illustrations
+ Tsumugi-mado arranges your photos and illustrations into an MP4
+ slideshow video with gentle zoom and pan motion, transition effects
+ (crossfade, slide, wipe, circle and more), captions and background
+ music. The user interface is in Japanese.
 CTRL
 
 cat > "$ROOT/DEBIAN/postinst" <<'SH'

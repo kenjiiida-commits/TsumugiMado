@@ -1,14 +1,16 @@
 [Desktop Entry]
 Type=Application
-Name=つむぎ窓
-Name[en]=Tsumugi-mado
-GenericName=スライドショー動画作成
-Comment=写真やイラストからスライドショー動画を作ります
-Comment[en]=Make slideshow videos from photos and illustrations
+Name=Tsumugi-mado
+Name[ja]=つむぎ窓
+GenericName=Slideshow Video Maker
+GenericName[ja]=スライドショー動画作成
+Comment=Make slideshow videos from photos and illustrations
+Comment[ja]=写真やイラストからスライドショー動画を作ります
 Exec=tsumugi-mado %F
 Icon=tsumugi-mado
 Terminal=false
 Categories=AudioVideo;Video;Graphics;
 MimeType=image/jpeg;image/png;image/webp;image/bmp;image/gif;image/tiff;
-Keywords=slideshow;video;photo;スライドショー;動画;写真;
+Keywords=slideshow;video;photo;
+Keywords[ja]=スライドショー;動画;写真;slideshow;video;photo;
 StartupWMClass=tsumugi-mado
