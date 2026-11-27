@@ -31,15 +31,18 @@ Section: video
 Priority: optional
 Architecture: all
 Installed-Size: $SIZE
-Depends: python3 (>= 3.10), python3-pil, python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets, ffmpeg
+Depends: python3 (>= 3.10), python3-pil, python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets, python3-pyside6.qtmultimedia, ffmpeg
 Recommends: fonts-noto-cjk
 Maintainer: Kenji Iida <kenjiiida-commits@users.noreply.github.com>
 Homepage: https://github.com/kenjiiida-commits/TsumugiMado
 Description: Make slideshow videos from photos and illustrations
  Tsumugi-mado arranges your photos and illustrations into an MP4
  slideshow video with gentle zoom and pan motion, transition effects
- (crossfade, slide, wipe, circle and more), captions and background
- music. The user interface is in Japanese.
+ (crossfade, slide, wipe, circle and more), captions, title and ending
+ screens, and background music. You can preview the whole video with
+ music before exporting, sort photos by the date they were taken, and
+ export faster by using several CPU cores. The user interface is in
+ Japanese.
 CTRL
 
 cat > "$ROOT/DEBIAN/postinst" <<'SH'

@@ -11,14 +11,18 @@
 License: MIT
 """
 
+import bisect
 import json
+import multiprocessing
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, asdict
+from datetime import datetime
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
@@ -28,11 +32,16 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
     QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QProgressBar,
-    QPushButton, QSlider, QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QMenu, QPushButton, QSlider, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
+try:
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+    HAS_AUDIO = True
+except Exception:          # 音を鳴らす部品が無くても、映像のプレビューはできる
+    HAS_AUDIO = False
 
 APP_NAME = "つむぎ窓"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 AUDIO_FILTER = "音声ファイル (*.mp3 *.m4a *.aac *.wav *.ogg *.flac *.opus)"
@@ -90,6 +99,7 @@ CAPTION_STYLES = [
     ("白い文字・縁取り（帯なし）", "outline_white"),
     ("黄色い文字・縁取り（帯なし）", "outline_yellow"),
 ]
+TITLE_BACKGROUNDS = [("写真をぼかして使う", "photo"), ("黒", "black"), ("白", "white")]
 QUALITIES = [("標準", "normal"), ("高画質（ファイルは大きめ）", "high"), ("軽い（ファイルは小さめ）", "light")]
 QUALITY_ARGS = {
     "normal": ["-preset", "veryfast", "-crf", "20"],
@@ -111,6 +121,7 @@ class Clip:
     duration: float = 4.0
     motion: str = "auto"
     caption: str = ""
+    kind: str = "image"      # image / title / ending
 
 
 @dataclass
@@ -128,6 +139,10 @@ class Settings:
     caption_size: float = 0.055
     caption_style: str = "band_dark"
     quality: str = "normal"
+    title_text: str = ""
+    ending_text: str = ""
+    title_sec: float = 3.0
+    title_bg: str = "photo"
 
     @classmethod
     def from_dict(cls, d):
@@ -336,6 +351,85 @@ class ClipRenderer:
         return f
 
 
+class TitleRenderer:
+    """タイトル画面・エンディング（文字だけの画面）。ゆっくり少しだけ近づく。"""
+
+    def __init__(self, clip, W, H, s, font_path, image=None):
+        self.W, self.H = W, H
+        q = 1.08
+        cw, ch = round(W * q), round(H * q)
+        self.cw, self.ch = cw, ch
+        bg = s.title_bg
+        if bg == "photo" and (image is not None or clip.path):
+            try:
+                im = image if image is not None else load_image(clip.path, (cw, ch))
+                small = ImageOps.fit(im, (max(1, cw // 6), max(1, ch // 6)), Image.Resampling.BILINEAR)
+                base = small.filter(ImageFilter.GaussianBlur(4)).resize((cw, ch), Image.Resampling.BILINEAR)
+                base = Image.blend(base, Image.new("RGB", (cw, ch), (0, 0, 0)), 0.5)
+            except Exception:
+                base = Image.new("RGB", (cw, ch), (0, 0, 0))
+            fill, stroke = (255, 255, 255), (0, 0, 0)
+        elif bg == "white":
+            base = Image.new("RGB", (cw, ch), (255, 255, 255))
+            fill, stroke = (30, 30, 30), None
+        else:
+            base = Image.new("RGB", (cw, ch), (0, 0, 0))
+            fill, stroke = (255, 255, 255), None
+        size = max(16, int(min(W, H) * 0.085 * q))
+        try:
+            font = ImageFont.truetype(font_path, size) if font_path else ImageFont.load_default()
+        except Exception:
+            font = ImageFont.load_default()
+        d = ImageDraw.Draw(base)
+        lines = wrap_text(clip.caption, font, d, cw * 0.82)
+        line_h = int(size * 1.45)
+        y = (ch - line_h * len(lines)) / 2 + (line_h - size) / 2
+        for line in lines:
+            tw = d.textlength(line, font=font)
+            x = (cw - tw) / 2
+            if stroke:
+                d.text((x, y), line, font=font, fill=fill, stroke_width=max(2, size // 14), stroke_fill=stroke)
+            else:
+                d.text((x, y), line, font=font, fill=fill)
+            y += line_h
+        self.canvas = base
+
+    def frame(self, p):
+        z = 1.0 + 0.06 * ease(p)
+        w, h = self.cw / z, self.ch / z
+        rect = ((self.cw - w) / 2, (self.ch - h) / 2, (self.cw + w) / 2, (self.ch + h) / 2)
+        return self.canvas.transform((self.W, self.H), Image.Transform.EXTENT, rect,
+                                     Image.Resampling.BILINEAR)
+
+
+def make_renderer(clip, index, W, H, s, font_path, image=None, quality=QUALITY):
+    if clip.kind in ("title", "ending"):
+        return TitleRenderer(clip, W, H, s, font_path, image=image)
+    return ClipRenderer(clip, index, W, H, s, font_path, image=image, quality=quality)
+
+
+def timeline_clips(clips, s):
+    """画像の並びに、タイトル画面とエンディングを足した並びを返す。
+    返り値: (並び, 画像の番号の並び)  ※タイトル等は番号 -1"""
+    out, idx = [], []
+    if s.title_text.strip() and clips:
+        out.append(Clip(path=clips[0].path, duration=s.title_sec, caption=s.title_text, kind="title"))
+        idx.append(-1)
+    for i, c in enumerate(clips):
+        out.append(c)
+        idx.append(i)
+    if s.ending_text.strip() and clips:
+        out.append(Clip(path=clips[-1].path, duration=s.title_sec, caption=s.ending_text, kind="ending"))
+        idx.append(-1)
+    return out, idx
+
+
+def find_index(t, clips, starts):
+    """時刻 t に表示中の最初の番号。"""
+    ends = [st + c.duration for st, c in zip(starts, clips)]
+    return min(bisect.bisect_right(ends, t), len(clips) - 1)
+
+
 def transition_kind(s, k):
     """k 番目の切り替え（k 枚目→k+1 枚目）に使う効果。"""
     if s.transition == "auto":
@@ -396,7 +490,7 @@ def apply_transition(fa, fb, a, kind):
 
 
 def compose_frame(t, i, clips, starts, T, get, s):
-    """時刻 t の1コマを作る（i は表示中の最初の画像の番号）。"""
+    """時刻 t の1コマを作る（i は表示中の最初の番号）。"""
     frame = get(i).frame((t - starts[i]) / clips[i].duration)
     j = i + 1
     if T > 0 and j < len(clips) and t >= starts[j]:
@@ -416,91 +510,232 @@ def build_timeline(clips, s):
     return starts, T, t + T
 
 
-def export_video(clips, s, out_path, progress_cb=None, is_cancelled=lambda: False):
-    """動画を書き出す本体（GUIなしでも使える）。"""
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        raise RuntimeError("ffmpeg が見つかりません。\nsudo apt install ffmpeg でインストールしてください。")
-    if not clips:
-        raise RuntimeError("画像がありません。")
+class Timeline:
+    """動画全体（タイトル・画像・エンディング）の時間割り。プレビューと書き出しで共通。"""
 
-    W, H, fps = s.width, s.height, s.fps
-    starts, T, total = build_timeline(clips, s)
-    nframes = max(1, int(round(total * fps)))
-    font_path = find_font()
+    def __init__(self, clips, s, W, H, font_path, image_source=None, quality=QUALITY):
+        self.s, self.W, self.H, self.font_path = s, W, H, font_path
+        self.clips, self.index = timeline_clips(clips, s)
+        self.starts, self.T, self.total = build_timeline(self.clips, s) if self.clips else ([], 0.0, 0.0)
+        self.edge = min(0.7, self.total / 4) if s.fade_edges else 0.0
+        self.image_source = image_source      # プレビュー用：縮小画像を返す関数
+        self.quality = quality
+        self.cache = {}
+        self.black = Image.new("RGB", (W, H), (0, 0, 0))
 
-    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-           "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "-"]
-    if s.bgm:
-        cmd += ["-stream_loop", "-1", "-i", s.bgm]
-    cmd += ["-map", "0:v"]
-    if s.bgm:
-        cmd += ["-map", "1:a:0"]
-    cmd += ["-c:v", "libx264"] + QUALITY_ARGS.get(s.quality, QUALITY_ARGS["normal"]) + ["-pix_fmt", "yuv420p"]
-    if s.bgm:
-        fade_st = max(0.0, total - 2.0)
-        vol = max(0, s.bgm_volume) / 100.0
-        cmd += ["-c:a", "aac", "-b:a", "192k",
-                "-af", f"volume={vol:.2f},afade=t=in:d=0.5,afade=t=out:st={fade_st:.3f}:d=2"]
-    cmd += ["-t", f"{total:.3f}", "-movflags", "+faststart", out_path]
+    def get(self, k):
+        if k not in self.cache:
+            c = self.clips[k]
+            img = self.image_source(c.path) if (self.image_source and c.path) else None
+            self.cache[k] = make_renderer(c, max(0, self.index[k]), self.W, self.H, self.s,
+                                          self.font_path, image=img, quality=self.quality)
+        return self.cache[k]
 
+    def frame(self, t, fps=30):
+        t = min(max(t, 0.0), max(0.0, self.total - 1e-6))
+        i = find_index(t, self.clips, self.starts)
+        for k in [k for k in self.cache if k < i - 1]:
+            del self.cache[k]
+        frame = compose_frame(t, i, self.clips, self.starts, self.T, self.get, self.s)
+        if self.edge > 0:
+            a = min(1.0, t / self.edge, (self.total - t - 1.0 / fps) / self.edge)
+            if a < 1.0:
+                frame = Image.blend(self.black, frame, max(0.0, a))
+        return frame
+
+
+# ---- 書き出し（CPUのコアを複数使って区間ごとに並行して作る）
+
+_worker_cancel = None
+_worker_counter = None
+
+
+def _init_worker(cancel, counter):
+    global _worker_cancel, _worker_counter
+    _worker_cancel, _worker_counter = cancel, counter
+
+
+def render_segment(clip_dicts, settings_dict, f0, f1, out_path, threads):
+    """f0〜f1-1 コマ目を描いて、音なしの動画ファイルにする（別プロセスで動く）。"""
+    s = Settings.from_dict(settings_dict)
+    clips = [Clip(**d) for d in clip_dicts]
+    tl = Timeline(clips, s, s.width, s.height, find_font())
+    cmd = [shutil.which("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error",
+           "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{s.width}x{s.height}", "-r", str(s.fps), "-i", "-",
+           "-an", "-c:v", "libx264"] + QUALITY_ARGS.get(s.quality, QUALITY_ARGS["normal"]) + \
+          ["-threads", str(threads), "-pix_fmt", "yuv420p", "-f", "mp4", out_path]
     log = tempfile.TemporaryFile()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log)
-    cache = {}
-    black = Image.new("RGB", (W, H), (0, 0, 0))
-    edge = min(0.7, total / 4) if s.fade_edges else 0.0
-    t0 = time.time()
-    first = 0
-
-    def get(i):
-        if i not in cache:
-            cache[i] = ClipRenderer(clips[i], i, W, H, s, font_path)
-        return cache[i]
-
+    done = 0
     try:
-        for f in range(nframes):
-            if is_cancelled():
+        for f in range(f0, f1):
+            if _worker_cancel is not None and _worker_cancel.is_set():
                 raise InterruptedError()
-            t = f / fps
-            while first < len(clips) - 1 and t >= starts[first] + clips[first].duration:
-                first += 1
-            for k in [k for k in cache if k < first]:
-                del cache[k]
-            frame = compose_frame(t, first, clips, starts, T, get, s)
-            if edge > 0:
-                a = min(1.0, t / edge, (total - t - 1.0 / fps) / edge)
-                if a < 1.0:
-                    frame = Image.blend(black, frame, max(0.0, a))
-            try:
-                proc.stdin.write(frame.tobytes())
-            except BrokenPipeError:
-                break
-            if progress_cb and (f % 5 == 0 or f == nframes - 1):
-                el = time.time() - t0
-                remain = el / (f + 1) * (nframes - f - 1)
-                progress_cb(int((f + 1) * 100 / nframes), remain)
+            proc.stdin.write(tl.frame(f / s.fps, s.fps).tobytes())
+            done += 1
+            if done % 5 == 0 and _worker_counter is not None:
+                with _worker_counter.get_lock():
+                    _worker_counter.value += 5
+                done = 0
         proc.stdin.close()
-        rc = proc.wait()
-        if rc != 0:
+        if proc.wait() != 0:
             log.seek(0)
-            msg = log.read().decode("utf-8", "replace")[-1500:]
-            raise RuntimeError(f"ffmpeg でエラーが出ました:\n{msg}")
-    except InterruptedError:
+            raise RuntimeError(log.read().decode("utf-8", "replace")[-1500:])
+    except BaseException:
         try:
             proc.stdin.close()
         except Exception:
             pass
         proc.kill()
         proc.wait()
-        if os.path.exists(out_path):
-            os.remove(out_path)
         raise
     finally:
         log.close()
+    if done and _worker_counter is not None:
+        with _worker_counter.get_lock():
+            _worker_counter.value += done
+    return out_path
+
+
+def default_workers():
+    n = os.cpu_count() or 2
+    return max(1, min(8, n // 2))
+
+
+def export_video(clips, s, out_path, progress_cb=None, is_cancelled=lambda: False, workers=None):
+    """動画を書き出す本体（GUIなしでも使える）。"""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg が見つかりません。\nsudo apt install ffmpeg でインストールしてください。")
+    if not clips:
+        raise RuntimeError("画像がありません。")
+    tclips, _ = timeline_clips(clips, s)
+    _, _, total = build_timeline(tclips, s)
+    fps = s.fps
+    nframes = max(1, int(round(total * fps)))
+    workers = workers or default_workers()
+    # 短い動画は分けない。1区間は最低2秒分
+    nseg = max(1, min(workers * 2, nframes // (fps * 2)))
+    bounds = [round(nframes * k / nseg) for k in range(nseg + 1)]
+    threads = max(1, (os.cpu_count() or 2) // max(1, min(workers, nseg)))
+
+    tmpdir = tempfile.mkdtemp(prefix="tsumugi_")
+    ctx = multiprocessing.get_context("spawn")
+    cancel = ctx.Event()
+    counter = ctx.Value("i", 0)
+    clip_dicts = [asdict(c) for c in clips]
+    sd = asdict(s)
+    seg_paths = [os.path.join(tmpdir, f"seg{k:03d}.mp4") for k in range(nseg)]
+    t0 = time.time()
+    try:
+        with ProcessPoolExecutor(max_workers=min(workers, nseg), mp_context=ctx,
+                                 initializer=_init_worker, initargs=(cancel, counter)) as ex:
+            futs = [ex.submit(render_segment, clip_dicts, sd, bounds[k], bounds[k + 1], seg_paths[k], threads)
+                    for k in range(nseg)]
+            while True:
+                if is_cancelled():
+                    cancel.set()
+                    for fu in futs:
+                        fu.cancel()
+                    raise InterruptedError()
+                finished = all(fu.done() for fu in futs)
+                for fu in futs:
+                    if fu.done() and not fu.cancelled() and fu.exception() is not None:
+                        cancel.set()
+                        e = fu.exception()
+                        if isinstance(e, InterruptedError):
+                            raise e
+                        raise RuntimeError(f"動画を作る途中でエラーが出ました:\n{e}")
+                if progress_cb:
+                    doneF = min(counter.value, nframes)
+                    el = time.time() - t0
+                    remain = el / doneF * (nframes - doneF) if doneF > 0 else 0.0
+                    progress_cb(min(99, int(doneF * 100 / nframes)), remain)
+                if finished:
+                    break
+                time.sleep(0.2)
+
+        # 区間をつなげて、BGMを付ける
+        lst = os.path.join(tmpdir, "list.txt")
+        with open(lst, "w", encoding="utf-8") as fp:
+            for pth in seg_paths:
+                fp.write("file '" + pth.replace("'", "'\\''") + "'\n")
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst]
+        if s.bgm:
+            cmd += ["-stream_loop", "-1", "-i", s.bgm, "-map", "0:v", "-map", "1:a:0"]
+        cmd += ["-c:v", "copy"]
+        if s.bgm:
+            fade_st = max(0.0, total - 2.0)
+            vol = max(0, s.bgm_volume) / 100.0
+            cmd += ["-c:a", "aac", "-b:a", "192k",
+                    "-af", f"volume={vol:.2f},afade=t=in:d=0.5,afade=t=out:st={fade_st:.3f}:d=2"]
+        cmd += ["-t", f"{total:.3f}", "-movflags", "+faststart", out_path]
+        r = subprocess.run(cmd, capture_output=True)
+        if r.returncode != 0:
+            raise RuntimeError("ffmpeg でエラーが出ました:\n" + r.stderr.decode("utf-8", "replace")[-1500:])
+        if progress_cb:
+            progress_cb(100, 0.0)
+    except BaseException:
+        if os.path.exists(out_path):
+            try:
+                os.remove(out_path)
+            except Exception:
+                pass
+        raise
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
     return total
 
 
 # ---------------------------------------------------------------- GUI 部品
+
+def photo_datetime(path):
+    """写真の撮影日時。返り値 (日時, 撮影日時が写真に記録されていたか)。"""
+    try:
+        with Image.open(path) as im:
+            ex = im.getexif()
+            v = ex.get_ifd(0x8769).get(36867) or ex.get_ifd(0x8769).get(36868) or ex.get(306)
+        if v:
+            v = v.strip().replace("\x00", "")
+            return datetime.strptime(v[:19], "%Y:%m:%d %H:%M:%S"), True
+    except Exception:
+        pass
+    try:
+        return datetime.fromtimestamp(os.path.getmtime(path)), False
+    except Exception:
+        return datetime(1970, 1, 1), False
+
+
+WEEKDAYS = "月火水木金土日"
+DATE_FORMATS = [
+    ("2026年8月12日", lambda d: f"{d.year}年{d.month}月{d.day}日"),
+    ("2026年8月12日（水）", lambda d: f"{d.year}年{d.month}月{d.day}日（{WEEKDAYS[d.weekday()]}）"),
+    ("2026/8/12", lambda d: f"{d.year}/{d.month}/{d.day}"),
+    ("8月12日", lambda d: f"{d.month}月{d.day}日"),
+]
+
+
+_AUDIO_CHECK = """
+import os
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtMultimedia import QAudioOutput, QMediaDevices
+app = QGuiApplication([])
+o = QAudioOutput()
+print("OK" if QMediaDevices.audioOutputs() else "NODEV")
+"""
+
+
+def audio_works():
+    """音を鳴らせる環境か、別のプロセスで安全に確かめる（失敗してもアプリは落ちない）。"""
+    if not HAS_AUDIO:
+        return False
+    try:
+        r = subprocess.run([sys.executable, "-c", _AUDIO_CHECK], capture_output=True, text=True, timeout=10)
+        return r.returncode == 0 and "OK" in r.stdout
+    except Exception:
+        return False
+
 
 def audio_duration(path):
     """音声ファイルの長さ（秒）。分からなければ None。"""
@@ -600,6 +835,12 @@ class MainWindow(QMainWindow):
         self.play_fn = None
         self.play_start = 0.0
         self.play_t0 = self.play_t1 = 0.0
+        self.play_full = False
+        self.full_tl = None
+        self.full_sig = None
+        self.player = None
+        self.audio_out = None
+        self.audio_ok = None
 
         self.preview_timer = QTimer(self, singleShot=True, interval=150)
         self.preview_timer.timeout.connect(self.update_preview)
@@ -636,7 +877,7 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         for text, fn in [("＋ 画像を追加", self.choose_files), ("削除", self.remove_selected),
                          ("↑", lambda: self.move_selected(-1)), ("↓", lambda: self.move_selected(1)),
-                         ("名前順", self.sort_by_name)]:
+                         ("名前順", self.sort_by_name), ("撮影日順", self.sort_by_date)]:
             b = QPushButton(text)
             b.clicked.connect(fn)
             row.addWidget(b)
@@ -660,6 +901,20 @@ class MainWindow(QMainWindow):
         prow.addWidget(self.play_btn)
         prow.addWidget(self.play_trans_btn)
         rv.addLayout(prow)
+        frow = QHBoxLayout()
+        self.full_btn = QPushButton("▶ 全体を再生")
+        self.full_btn.setToolTip("タイトルからエンディングまで、BGMといっしょに通して再生します")
+        self.full_btn.clicked.connect(self.toggle_full_play)
+        self.seek = QSlider(Qt.Orientation.Horizontal)
+        self.seek.setRange(0, 1000)
+        self.seek.valueChanged.connect(self.on_seek_changed)
+        self.seek.sliderReleased.connect(self.on_seek_released)
+        self.time_label = QLabel("0:00 / 0:00")
+        self.time_label.setMinimumWidth(96)
+        frow.addWidget(self.full_btn)
+        frow.addWidget(self.seek, 1)
+        frow.addWidget(self.time_label)
+        rv.addLayout(frow)
 
         g1 = QGroupBox("選んだ画像の設定（複数選んで一度に変更もできます）")
         f1 = QFormLayout(g1)
@@ -682,6 +937,12 @@ class MainWindow(QMainWindow):
         f1.addRow("動き", self.motion)
         f1.addRow("字幕", self.caption)
         f1.addRow(apply_all)
+        self.date_btn = QPushButton("📅 撮影日を字幕に入れる")
+        dm = QMenu(self.date_btn)
+        for label, fn in DATE_FORMATS:
+            dm.addAction(f"「{label}」の形で入れる", lambda fn=fn: self.date_captions(fn))
+        self.date_btn.setMenu(dm)
+        f1.addRow(self.date_btn)
         rv.addWidget(g1)
 
         tabs = QTabWidget()
@@ -775,6 +1036,36 @@ class MainWindow(QMainWindow):
         f4.addRow(self.bgm_len_label)
         self.bgm.textChanged.connect(self.on_bgm_changed)
         tabs.addTab(tb, "BGM")
+
+        # タイトルタブ
+        tt = QWidget()
+        f5 = QFormLayout(tt)
+        self.title_text = QLineEdit()
+        self.title_text.setPlaceholderText("例：夏の思い出／2026年8月（空なら入れない。「／」で改行）")
+        self.ending_text = QLineEdit()
+        self.ending_text.setPlaceholderText("例：おわり（空なら入れない）")
+        self.title_sec = QDoubleSpinBox()
+        self.title_sec.setRange(1.0, 15.0)
+        self.title_sec.setSingleStep(0.5)
+        self.title_sec.setValue(3.0)
+        self.title_sec.setSuffix(" 秒")
+        self.title_bg = QComboBox()
+        for label, key in TITLE_BACKGROUNDS:
+            self.title_bg.addItem(label, key)
+        f5.addRow("タイトル", self.title_text)
+        f5.addRow("エンディング", self.ending_text)
+        f5.addRow("表示する長さ", self.title_sec)
+        f5.addRow("背景", self.title_bg)
+        tnote = QLabel("「写真をぼかして使う」は、タイトルに最初の写真、エンディングに最後の写真を使います。")
+        tnote.setWordWrap(True)
+        f5.addRow(tnote)
+        self.title_text.textChanged.connect(lambda *_: self.show_title_preview("title"))
+        self.ending_text.textChanged.connect(lambda *_: self.show_title_preview("ending"))
+        self.title_bg.currentIndexChanged.connect(lambda *_: self.show_title_preview(None))
+        for w in (self.title_text, self.ending_text):
+            w.textChanged.connect(self.update_total)
+        self.title_sec.valueChanged.connect(self.update_total)
+        tabs.addTab(tt, "タイトル")
         rv.addWidget(tabs)
 
         for w in (self.res, self.bg, self.cap_pos, self.cap_size, self.cap_style):
@@ -904,6 +1195,66 @@ class MainWindow(QMainWindow):
             self._add_clip(c)
         self.update_total()
 
+    def sort_by_date(self):
+        clips = self.clips()
+        if not clips:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            dated = [(photo_datetime(c.path), k, c) for k, c in enumerate(clips)]
+        finally:
+            QApplication.restoreOverrideCursor()
+        dated.sort(key=lambda x: (x[0][0], x[1]))
+        self.list.clear()
+        for _, _, c in dated:
+            self._add_clip(c)
+        self.list.setCurrentRow(0)
+        self.update_total()
+        no_exif = sum(1 for (dt, ok), _, _ in dated if not ok)
+        msg = "撮影日の順に並べました。"
+        if no_exif:
+            msg += f"\n（{no_exif} 枚は撮影日が記録されていなかったので、ファイルの日付を使いました）"
+        self.status.setText(msg.replace("\n", " "))
+
+    def date_captions(self, fmt):
+        n = self.list.count()
+        if n == 0:
+            QMessageBox.information(self, APP_NAME, "先に画像を追加してください。")
+            return
+        items = [self.list.item(i) for i in range(n)]
+        has_caption = [it for it in items if it.data(Qt.ItemDataRole.UserRole).get("caption", "").strip()]
+        overwrite = True
+        if has_caption:
+            box = QMessageBox(self)
+            box.setWindowTitle(APP_NAME)
+            box.setText(f"{len(has_caption)} 枚には、すでに字幕があります。どうしますか？")
+            b_empty = box.addButton("字幕が空の画像だけに入れる", QMessageBox.ButtonRole.AcceptRole)
+            b_all = box.addButton("すべて日付に置き換える", QMessageBox.ButtonRole.DestructiveRole)
+            box.addButton("キャンセル", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() is b_empty:
+                overwrite = False
+            elif box.clickedButton() is not b_all:
+                return
+        no_exif = 0
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for it in items:
+                d = it.data(Qt.ItemDataRole.UserRole)
+                if d.get("caption", "").strip() and not overwrite:
+                    continue
+                dt, ok = photo_datetime(d["path"])
+                no_exif += 0 if ok else 1
+                d["caption"] = fmt(dt)
+                it.setData(Qt.ItemDataRole.UserRole, d)
+                it.setText(self._item_text(Clip(**d)))
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.on_selection_changed()
+        if no_exif:
+            QMessageBox.information(self, APP_NAME,
+                                    f"{no_exif} 枚は撮影日が記録されていなかったので、ファイルの日付を入れました。")
+
     def clips(self):
         return [Clip(**self.list.item(i).data(Qt.ItemDataRole.UserRole)) for i in range(self.list.count())]
 
@@ -914,14 +1265,17 @@ class MainWindow(QMainWindow):
                         background=self.bg.currentData(), fade_edges=self.fade_edges.isChecked(),
                         bgm=self.bgm.text(), bgm_volume=self.bgm_vol.value(),
                         caption_pos=self.cap_pos.currentData(), caption_size=self.cap_size.currentData(),
-                        caption_style=self.cap_style.currentData(), quality=self.quality.currentData())
+                        caption_style=self.cap_style.currentData(), quality=self.quality.currentData(),
+                        title_text=self.title_text.text(), ending_text=self.ending_text.text(),
+                        title_sec=self.title_sec.value(), title_bg=self.title_bg.currentData())
 
     def apply_settings(self, s):
         """Settings の内容を画面に反映する。"""
         for combo, val in [(self.res, (s.width, s.height)), (self.fps, s.fps),
                            (self.trans, s.transition), (self.bg, s.background),
                            (self.cap_pos, s.caption_pos), (self.cap_size, s.caption_size),
-                           (self.cap_style, s.caption_style), (self.quality, s.quality)]:
+                           (self.cap_style, s.caption_style), (self.quality, s.quality),
+                           (self.title_bg, s.title_bg)]:
             i = combo.findData(val)
             if i >= 0:
                 combo.setCurrentIndex(i)
@@ -929,6 +1283,9 @@ class MainWindow(QMainWindow):
         self.fade_edges.setChecked(s.fade_edges)
         self.bgm.setText(s.bgm if s.bgm and os.path.exists(s.bgm) else "")
         self.bgm_vol.setValue(int(s.bgm_volume))
+        self.title_text.setText(s.title_text)
+        self.ending_text.setText(s.ending_text)
+        self.title_sec.setValue(s.title_sec)
 
     # ---- 画像ごとの設定
     def set_editors_enabled(self, on):
@@ -979,9 +1336,14 @@ class MainWindow(QMainWindow):
         clips = self.clips()
         if not clips:
             self.total_label.setText("動画の長さ：—")
+            self.time_label.setText("0:00 / 0:00")
             return
-        _, _, total = build_timeline(clips, self.settings())
+        tclips, _ = timeline_clips(clips, self.settings())
+        _, _, total = build_timeline(tclips, self.settings())
         self.total_label.setText(f"動画の長さ：{fmt_time(total)}（画像 {len(clips)} 枚）")
+        if not self.play_timer.isActive():
+            t = self.seek.value() / 1000.0 * total
+            self.time_label.setText(f"{int(t)//60}:{int(t)%60:02d} / {int(total)//60}:{int(total)%60:02d}")
 
     def choose_bgm(self):
         start = self.prefs.value("last_bgm_dir", os.path.expanduser("~/Music"))
@@ -1011,12 +1373,27 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, APP_NAME, "曲の長さが分かりませんでした。")
             return
         s = self.settings()
-        T = s.transition_sec if (s.transition != "cut" and n > 1) else 0.0
-        D = (L + T * (n - 1)) / n
-        if T > 0 and T > D * 0.5:
-            D = 2 * L / (n + 1)
-        clamped = D < 1.0 or D > 60.0
-        D = round(min(60.0, max(1.0, D)), 2)
+        base = self.clips()
+
+        def total_for(D):
+            cl = [Clip(**{**asdict(c), "duration": D}) for c in base]
+            tc, _ = timeline_clips(cl, s)
+            return build_timeline(tc, s)[2]
+
+        lo, hi = 1.0, 60.0
+        if total_for(lo) >= L:
+            D, clamped = lo, total_for(lo) > L + 0.05
+        elif total_for(hi) <= L:
+            D, clamped = hi, total_for(hi) < L - 0.05
+        else:
+            for _ in range(50):
+                mid = (lo + hi) / 2
+                if total_for(mid) < L:
+                    lo = mid
+                else:
+                    hi = mid
+            D, clamped = (lo + hi) / 2, False
+        D = round(D, 2)
         for i in range(n):
             it = self.list.item(i)
             d = it.data(Qt.ItemDataRole.UserRole)
@@ -1025,7 +1402,8 @@ class MainWindow(QMainWindow):
             it.setText(self._item_text(Clip(**d)))
         self.on_selection_changed()
         self.update_total()
-        _, _, total = build_timeline(self.clips(), self.settings())
+        tc, _ = timeline_clips(self.clips(), self.settings())
+        _, _, total = build_timeline(tc, self.settings())
         msg = f"1枚あたり {D:g} 秒にしました。\n動画の長さ：{fmt_time(total)}（曲：{fmt_time(L)}）"
         if clamped:
             msg += "\n\n1枚の長さは1〜60秒までなので、曲の長さとぴったりにはなりませんでした。\n画像の枚数を増やすか減らしてみてください。"
@@ -1043,6 +1421,10 @@ class MainWindow(QMainWindow):
         self.fade_edges.toggled.connect(self.mark_dirty)
         self.bgm.textChanged.connect(self.mark_dirty)
         self.bgm_vol.valueChanged.connect(self.mark_dirty)
+        self.title_text.textChanged.connect(self.mark_dirty)
+        self.ending_text.textChanged.connect(self.mark_dirty)
+        self.title_sec.valueChanged.connect(self.mark_dirty)
+        self.title_bg.currentIndexChanged.connect(self.mark_dirty)
 
     def mark_dirty(self, *_):
         if not self.dirty:
@@ -1081,6 +1463,7 @@ class MainWindow(QMainWindow):
             try:
                 s = Settings.from_dict(json.loads(raw))
                 s.bgm = ""          # 曲は毎回選ぶ
+                s.title_text = s.ending_text = ""
                 self.apply_settings(s)
             except Exception:
                 pass
@@ -1091,6 +1474,7 @@ class MainWindow(QMainWindow):
     def save_prefs(self):
         d = asdict(self.settings())
         d["bgm"] = ""
+        d["title_text"] = d["ending_text"] = ""
         self.prefs.setValue("settings", json.dumps(d, ensure_ascii=False))
         self.prefs.setValue("geometry", self.saveGeometry())
 
@@ -1107,21 +1491,37 @@ class MainWindow(QMainWindow):
         sc = min(lw / s.width, lh / s.height)
         return max(2, int(s.width * sc)), max(2, int(s.height * sc))
 
+    def _preview_image(self, path):
+        if path not in self.preview_images:
+            if len(self.preview_images) > 40:
+                self.preview_images.clear()
+            self.preview_images[path] = load_image(path, (1200, 1200))
+        return self.preview_images[path]
+
     def _renderer_for(self, row, s):
         c = Clip(**self.list.item(row).data(Qt.ItemDataRole.UserRole))
         pw, ph = self._preview_size(s)
-        if c.path not in self.preview_images:
-            if len(self.preview_images) > 30:
-                self.preview_images.clear()
-            self.preview_images[c.path] = load_image(c.path, (1200, 1200))
         return ClipRenderer(c, row, pw, ph, s, self.font_path,
-                            image=self.preview_images[c.path], quality=1.2), c
+                            image=self._preview_image(c.path), quality=1.2), c
+
+    def _full_timeline(self):
+        """プレビュー用の動画全体（小さいサイズ）。内容が変わったときだけ作り直す。"""
+        s = self.settings()
+        clips = self.clips()
+        pw, ph = self._preview_size(s)
+        sig = json.dumps([asdict(s), [asdict(c) for c in clips], pw, ph], ensure_ascii=False)
+        if self.full_tl is None or self.full_sig != sig:
+            self.full_tl = Timeline(clips, s, pw, ph, self.font_path,
+                                    image_source=self._preview_image, quality=1.2) if clips else None
+            self.full_sig = sig
+        return self.full_tl
 
     def update_preview(self):
         row = self._selected_row()
         if row < 0:
             self.preview.setPixmap(QPixmap())
             self.preview.setText("画像を追加するとここに表示されます")
+            self._update_time_label(0.0)
             return
         try:
             r, _ = self._renderer_for(row, self.settings())
@@ -1129,6 +1529,24 @@ class MainWindow(QMainWindow):
             self.preview.setText(f"読み込めませんでした：\n{e}")
             return
         self.preview.setPixmap(pil_to_pixmap(r.frame(0.5)))
+        if not self.play_timer.isActive():
+            self._update_time_label(self._seek_time())
+
+    def show_title_preview(self, kind):
+        """タイトル・エンディングの見た目をプレビューに出す。"""
+        if self.play_timer.isActive() or self.list.count() == 0:
+            return
+        s = self.settings()
+        if kind is None:
+            kind = "title" if s.title_text.strip() else ("ending" if s.ending_text.strip() else None)
+        if kind is None or not (s.title_text if kind == "title" else s.ending_text).strip():
+            self.schedule_preview()
+            return
+        tl = self._full_timeline()
+        for k, c in enumerate(tl.clips):
+            if c.kind == kind:
+                self.preview.setPixmap(pil_to_pixmap(tl.get(k).frame(0.5)))
+                return
 
     def toggle_play(self):
         """選んだ画像の動きを再生する。"""
@@ -1155,48 +1573,126 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, APP_NAME, "切り替えを確認するには、画像を2枚以上追加してください。")
             return
         i = min(row, n - 2)
-        s = self.settings()
-        all_clips = self.clips()
-        _, T, _ = build_timeline(all_clips, s)
-        try:
-            ra, ca = self._renderer_for(i, s)
-            rb, cb = self._renderer_for(i + 1, s)
-        except Exception:
+        tl = self._full_timeline()
+        k = tl.index.index(i)
+        if tl.T <= 0:
+            t0, t1 = max(0.0, tl.starts[k + 1] - 1.0), min(tl.total, tl.starts[k + 1] + 1.0)
+        else:
+            t0, t1 = max(0.0, tl.starts[k + 1] - 1.0), min(tl.total, tl.starts[k + 1] + tl.T + 1.0)
+        self._start_play(lambda t: tl.frame(t, 30), t0, t1, self.play_trans_btn)
+
+    # ---- 全体の再生
+    def _seek_time(self):
+        tl = self.full_tl
+        return (self.seek.value() / 1000.0) * tl.total if tl else 0.0
+
+    def _update_time_label(self, t):
+        tl = self.full_tl
+        total = tl.total if tl else 0.0
+        if tl is None and self.list.count():
+            tc, _ = timeline_clips(self.clips(), self.settings())
+            total = build_timeline(tc, self.settings())[2]
+        self.time_label.setText(f"{int(t)//60}:{int(t)%60:02d} / {int(total)//60}:{int(total)%60:02d}")
+
+    def toggle_full_play(self):
+        if self.play_timer.isActive():
+            self.stop_play()
             return
-        starts = [0.0, ca.duration - T]
-        rs = {0: ra, 1: rb}
+        if self.list.count() == 0:
+            return
+        tl = self._full_timeline()
+        t0 = self._seek_time()
+        if t0 >= tl.total - 0.05:
+            t0 = 0.0
+        self._start_play(lambda t: tl.frame(t, 30), t0, tl.total, self.full_btn, full=True)
 
-        # おまかせのときも、書き出しと同じ効果になるよう i 番目として扱う
-        def fn(t):
-            if T > 0 and t >= starts[1]:
-                fa = ra.frame(t / ca.duration)
-                fb = rb.frame((t - starts[1]) / cb.duration)
-                return apply_transition(fa, fb, (t - starts[1]) / T, transition_kind(s, i))
-            if t >= starts[1]:
-                return rb.frame((t - starts[1]) / cb.duration)
-            return ra.frame(t / ca.duration)
-        t0 = max(0.0, starts[1] - 1.0)
-        t1 = min(starts[1] + cb.duration, starts[1] + T + 1.0)
-        self._start_play(fn, t0, t1, self.play_trans_btn)
+    def on_seek_changed(self, v):
+        if self.play_timer.isActive() and not self.seek.isSliderDown():
+            return
+        if self.list.count() == 0:
+            return
+        tl = self._full_timeline()
+        t = v / 1000.0 * tl.total
+        self._update_time_label(t)
+        if not self.play_timer.isActive():
+            self.preview.setPixmap(pil_to_pixmap(tl.frame(t, 30)))
 
-    def _start_play(self, fn, t0, t1, btn):
+    def on_seek_released(self):
+        if self.play_timer.isActive() and self.play_full:
+            t = self._seek_time()
+            self.play_t0, self.play_start = t, time.time()
+            self._audio_start(t)
+
+    def _audio_start(self, t):
+        path = self.bgm.text()
+        if not path or not HAS_AUDIO:
+            return
+        if self.audio_ok is None:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                self.audio_ok = audio_works()
+            finally:
+                QApplication.restoreOverrideCursor()
+        if not self.audio_ok:
+            self.status.setText("この環境では音を鳴らせないため、プレビューは音なしで再生します（書き出す動画にはBGMが入ります）")
+            return
+        try:
+            if self.player is None:
+                self.audio_out = QAudioOutput(self)
+                self.player = QMediaPlayer(self)
+                self.player.setAudioOutput(self.audio_out)
+                self.player.setLoops(QMediaPlayer.Loops.Infinite)
+            if self.player.source() != QUrl.fromLocalFile(path):
+                self.player.setSource(QUrl.fromLocalFile(path))
+            self.audio_out.setVolume(min(1.0, self.bgm_vol.value() / 100.0))
+            L = self.bgm_len or 0
+            pos = (t % L) if L else t
+            self.player.setPosition(int(pos * 1000))
+            self.player.play()
+        except Exception:
+            pass
+
+    def _audio_stop(self):
+        if self.player is not None:
+            try:
+                self.player.pause()
+            except Exception:
+                pass
+
+    def _start_play(self, fn, t0, t1, btn, full=False):
         self.play_fn, self.play_t0, self.play_t1 = fn, t0, t1
+        self.play_full = full
         self.play_start = time.time()
         btn.setText("■ 止める")
+        if full:
+            self._audio_start(t0)
         self.play_timer.start()
 
     def _play_step(self):
         t = self.play_t0 + (time.time() - self.play_start)
         if t >= self.play_t1:
             self.preview.setPixmap(pil_to_pixmap(self.play_fn(self.play_t1 - 1e-3)))
+            if self.play_full:
+                self.seek.blockSignals(True)
+                self.seek.setValue(1000)
+                self.seek.blockSignals(False)
+                self._update_time_label(self.play_t1)
             self.stop_play()
             return
         self.preview.setPixmap(pil_to_pixmap(self.play_fn(t)))
+        if self.play_full and self.full_tl and not self.seek.isSliderDown():
+            self.seek.blockSignals(True)
+            self.seek.setValue(int(t / self.full_tl.total * 1000))
+            self.seek.blockSignals(False)
+            self._update_time_label(t)
 
     def stop_play(self):
         self.play_timer.stop()
+        self._audio_stop()
+        self.play_full = False
         self.play_btn.setText("▶ 動きを確認")
         self.play_trans_btn.setText("▶ 切り替えを確認")
+        self.full_btn.setText("▶ 全体を再生")
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
