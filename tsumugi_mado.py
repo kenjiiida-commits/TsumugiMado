@@ -41,7 +41,7 @@ except Exception:          # 音を鳴らす部品が無くても、映像のプ
     HAS_AUDIO = False
 
 APP_NAME = "つむぎ窓"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 AUDIO_FILTER = "音声ファイル (*.mp3 *.m4a *.aac *.wav *.ogg *.flac *.opus)"
@@ -77,10 +77,21 @@ TRANSITIONS = [
     ("ワイプ（右から左へ）", "wipe_rl"),
     ("円形に広がる", "circle"),
     ("ズームしながら切り替え", "zoom"),
+    ("ポンと飛び出してピタッとはまる", "pop_in"),
+    ("小さくなって飛んでいく", "shrink_out"),
+    ("くるっと回りながら登場", "spin_in"),
+    ("上に重ねてスライド（右から）", "cover_left"),
+    ("上に重ねてスライド（下から）", "cover_up"),
+    ("斜めワイプ", "wipe_diag"),
+    ("ブラインド", "blinds"),
+    ("ハート形に広がる", "heart"),
+    ("ぼかしながら切り替え", "blur"),
+    ("モザイク", "pixelate"),
     ("おまかせ（毎回変える）", "auto"),
     ("パッと切り替え", "cut"),
 ]
-AUTO_TRANSITIONS = ["fade", "slide_left", "circle", "dip_black", "wipe_lr", "zoom", "slide_up", "fade"]
+AUTO_TRANSITIONS = ["fade", "pop_in", "slide_left", "circle", "blur", "cover_left", "dip_black",
+                    "spin_in", "wipe_diag", "zoom", "shrink_out", "blinds", "fade", "cover_up"]
 
 FONT_CANDIDATES = [
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
@@ -480,6 +491,73 @@ def apply_transition(fa, fb, a, kind):
         ImageDraw.Draw(m).ellipse([sw / 2 - r, sh / 2 - r, sw / 2 + r, sh / 2 + r], fill=255)
         m = m.filter(ImageFilter.GaussianBlur(2)).resize((W, H), Image.Resampling.BILINEAR)
         return Image.composite(fb, fa, m)
+    if kind == "pop_in":
+        return _pop(fa, fb, a, grow=True)
+    if kind == "shrink_out":
+        return _pop(fb, fa, 1.0 - a, grow=False)
+    if kind == "spin_in":
+        return _spin_in(fa, fb, a)
+    if kind in ("cover_left", "cover_up"):
+        out = _dim(fa, 0.35 * e)
+        if kind == "cover_left":
+            x, y = round(W * (1 - e)), 0
+            sh = Image.new("RGB", (max(1, W // 40), H), (0, 0, 0))
+            out.paste(Image.blend(out.crop((max(0, x - sh.width), 0, max(1, x), H)).resize(sh.size), sh, 0.5),
+                      (x - sh.width, 0))
+        else:
+            x, y = 0, round(H * (1 - e))
+        out.paste(fb, (x, y))
+        return out
+    if kind == "wipe_diag":
+        sw, sh_ = max(2, W // 4), max(2, H // 4)
+        m = Image.new("L", (sw, sh_), 0)
+        span = sw + sh_
+        p0 = e * (span + 20) - 10
+        ImageDraw.Draw(m).polygon([(0, 0), (p0, 0), (p0 - sh_, sh_), (0, sh_)], fill=255)
+        m = m.filter(ImageFilter.GaussianBlur(2)).resize((W, H), Image.Resampling.BILINEAR)
+        return Image.composite(fb, fa, m)
+    if kind == "blinds":
+        n = 8
+        band = H / n
+        m = Image.new("L", (W, H), 0)
+        d = ImageDraw.Draw(m)
+        for k in range(n):
+            y0 = k * band
+            d.rectangle([0, y0, W, y0 + band * e], fill=255)
+        return Image.composite(fb, fa, m)
+    if kind == "heart":
+        sw, sh_ = max(2, W // 4), max(2, H // 4)
+        m = Image.new("L", (sw, sh_), 0)
+        r = e * max(sw, sh_) * 1.7
+        cx, cy = sw / 2, sh_ / 2 + r * 0.15
+        if r > 0.5:
+            import math
+            pts = []
+            for k in range(80):
+                t = 2 * math.pi * k / 80
+                x = 16 * math.sin(t) ** 3
+                y = 13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)
+                pts.append((cx + x * r / 16, cy - y * r / 16))
+            ImageDraw.Draw(m).polygon(pts, fill=255)
+        m = m.filter(ImageFilter.GaussianBlur(1.5)).resize((W, H), Image.Resampling.BILINEAR)
+        return Image.composite(fb, fa, m)
+    if kind == "blur":
+        k = 1.0 - abs(2 * a - 1)          # 真ん中でいちばんぼける
+        sw, sh_ = max(2, W // 4), max(2, H // 4)
+        mix = Image.blend(fa, fb, e).resize((sw, sh_), Image.Resampling.BILINEAR)
+        if k > 0.01:
+            mix = mix.filter(ImageFilter.GaussianBlur(6 * k))
+        mix = mix.resize((W, H), Image.Resampling.BILINEAR)
+        sharp = fa if a < 0.5 else fb
+        return Image.blend(sharp, mix, min(1.0, k * 1.6))
+    if kind == "pixelate":
+        k = 1.0 - abs(2 * a - 1)
+        src = fa if a < 0.5 else fb
+        cell = max(1, int(1 + k * min(W, H) / 18))
+        if cell <= 1:
+            return src
+        small = src.resize((max(1, W // cell), max(1, H // cell)), Image.Resampling.BILINEAR)
+        return small.resize((W, H), Image.Resampling.NEAREST)
     if kind == "zoom":
         z = 1.0 + 0.35 * e
         w, h = W / z, H / z
@@ -487,6 +565,93 @@ def apply_transition(fa, fb, a, kind):
         za = fa.transform((W, H), Image.Transform.EXTENT, rect, Image.Resampling.BILINEAR)
         return Image.blend(za, fb, e)
     return Image.blend(fa, fb, a)
+
+
+def _dim(im, amount):
+    if amount <= 0:
+        return im.copy()
+    return Image.blend(im, Image.new("RGB", im.size, (0, 0, 0)), min(1.0, amount))
+
+
+def ease_out_back(p, k=1.4):
+    """最後に少し行きすぎて、戻ってピタッと止まる動き。"""
+    p = min(max(p, 0.0), 1.0) - 1
+    return 1 + (k + 1) * p ** 3 + k * p ** 2
+
+
+def pop_scale(a):
+    """小さく出て → 大きくなり → 少し行きすぎて → ピタッと止まる、の大きさ。"""
+    import math
+    if a < 0.7:
+        q = a / 0.7
+        q = 4 * q ** 3 if q < 0.5 else 1 - (-2 * q + 2) ** 3 / 2     # ゆっくり→速く→ゆっくり
+        return 0.08 + (1.06 - 0.08) * q
+    q = (a - 0.7) / 0.3
+    return 1.0 + 0.06 * (1 - q) * math.cos(q * math.pi * 1.5)
+
+
+def _framed(img, w, h, border):
+    """白いふち付きの写真（プリント写真のような見た目）を w×h で作る。"""
+    pic = img.resize((max(1, w), max(1, h)), Image.Resampling.BILINEAR)
+    if border < 1:
+        return pic
+    out = Image.new("RGB", (w + 2 * border, h + 2 * border), (255, 255, 255))
+    out.paste(pic, (border, border))
+    return out
+
+
+def _pop(back, front, a, grow=True):
+    """front の写真が画面の真ん中から小さく出てきて、大きくなって画面にピタッとはまる。"""
+    W, H = back.size
+    a = min(max(a, 0.0), 1.0)
+    if a >= 1.0:
+        return front.copy()
+    if grow:
+        sc = pop_scale(a)
+    else:
+        sc = 0.08 + 0.92 * ease(a)
+    out = _dim(back, 0.45 * min(1.0, a * 1.5))
+    w, h = max(2, round(W * sc)), max(2, round(H * sc))
+    border = round(min(W, H) * 0.02 * max(0.0, 1.0 - max(0.0, a - 0.45) / 0.3)) if grow else \
+        round(min(W, H) * 0.02 * max(0.0, 1.0 - a * 1.25))
+    pic = _framed(front, w, h, border)
+    pw, ph = pic.size
+    x, y = (W - pw) // 2, (H - ph) // 2
+    # 影
+    off = max(2, round(min(W, H) * 0.012 * (1 - a)))
+    if off > 2 and sc < 0.98:
+        shadow = Image.new("L", (W, H), 0)
+        ImageDraw.Draw(shadow).rectangle([x + off, y + off, x + pw + off, y + ph + off], fill=110)
+        shadow = shadow.resize((max(1, W // 8), max(1, H // 8))).filter(ImageFilter.GaussianBlur(2)).resize((W, H))
+        out = Image.composite(Image.new("RGB", (W, H), (0, 0, 0)), out, shadow)
+    alpha = min(1.0, a / 0.12) if grow else 1.0
+    if alpha < 1.0:
+        region = out.crop((max(0, x), max(0, y), min(W, x + pw), min(H, y + ph)))
+        pic = pic.crop((max(0, -x), max(0, -y), max(0, -x) + region.width, max(0, -y) + region.height))
+        out.paste(Image.blend(region, pic, alpha), (max(0, x), max(0, y)))
+    else:
+        out.paste(pic, (x, y))
+    return out
+
+
+def _spin_in(back, front, a):
+    """front の写真がくるっと回りながら大きくなって登場する。"""
+    W, H = back.size
+    a = min(max(a, 0.0), 1.0)
+    if a >= 1.0:
+        return front.copy()
+    e = ease(a)
+    sc = 0.1 + 0.9 * e
+    angle = -360 * (1 - e)
+    out = _dim(back, 0.4 * e)
+    w, h = max(2, round(W * sc)), max(2, round(H * sc))
+    border = round(min(W, H) * 0.02 * max(0.0, 1.0 - a * 1.2))
+    pic = _framed(front, w, h, border).convert("RGBA")
+    if abs(angle) > 0.2:
+        pic = pic.rotate(angle, resample=Image.Resampling.BILINEAR, expand=True)
+    x, y = (W - pic.width) // 2, (H - pic.height) // 2
+    out.paste(pic, (x, y), pic)
+    return out
 
 
 def compose_frame(t, i, clips, starts, T, get, s):
