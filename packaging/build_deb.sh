@@ -37,12 +37,13 @@ Maintainer: Kenji Iida <kenjiiida-commits@users.noreply.github.com>
 Homepage: https://github.com/kenjiiida-commits/TsumugiMado
 Description: Make slideshow videos from photos and illustrations
  Tsumugi-mado arranges your photos and illustrations into an MP4
- slideshow video with gentle zoom and pan motion, transition effects
- (crossfade, slide, wipe, circle and more), captions, title and ending
- screens, and background music. You can preview the whole video with
- music before exporting, sort photos by the date they were taken, and
- export faster by using several CPU cores. The user interface is in
- Japanese.
+ slideshow video with gentle zoom and pan motion, more than twenty
+ transition effects (chosen for the whole video or per image),
+ animated captions, title and ending screens, background music and
+ narration read aloud by VOICEVOX (the VOICEVOX app must be running).
+ You can preview the whole video with sound before exporting, sort
+ photos by the date they were taken, undo and redo edits, and export
+ faster by using several CPU cores. The user interface is in Japanese.
 CTRL
 
 cat > "$ROOT/DEBIAN/postinst" <<'SH'

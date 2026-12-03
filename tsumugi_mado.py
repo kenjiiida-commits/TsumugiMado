@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
     QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QProgressBar,
-    QMenu, QPushButton, QSlider, QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QMenu, QPushButton, QScrollArea, QSlider, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 try:
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -41,7 +41,7 @@ except Exception:          # 音を鳴らす部品が無くても、映像のプ
     HAS_AUDIO = False
 
 APP_NAME = "つむぎ窓"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 AUDIO_FILTER = "音声ファイル (*.mp3 *.m4a *.aac *.wav *.ogg *.flac *.opus)"
@@ -90,6 +90,7 @@ TRANSITIONS = [
     ("おまかせ（毎回変える）", "auto"),
     ("パッと切り替え", "cut"),
 ]
+TRANSITION_LABEL = {k: v for v, k in TRANSITIONS}
 AUTO_TRANSITIONS = ["fade", "pop_in", "slide_left", "circle", "blur", "cover_left", "dip_black",
                     "spin_in", "wipe_diag", "zoom", "shrink_out", "blinds", "fade", "cover_up"]
 
@@ -111,6 +112,12 @@ CAPTION_STYLES = [
     ("黄色い文字・縁取り（帯なし）", "outline_yellow"),
 ]
 TITLE_BACKGROUNDS = [("写真をぼかして使う", "photo"), ("黒", "black"), ("白", "white")]
+CAPTION_ANIMS = [("いつも表示", "none"), ("ふわっと出る（フェード）", "fade"),
+                 ("下からスッと出る", "slide_up"), ("1文字ずつ出る", "typewriter")]
+TYPE_SPEED = 12          # 1文字ずつ出るときの速さ（文字/秒）
+VOICEVOX_URL = "http://127.0.0.1:50021"
+VOICE_LEAD = 0.3         # 画像が出てから話し始めるまで（秒）
+VOICE_TAIL = 0.6         # 話し終わってから次へ切り替わるまで（秒）
 QUALITIES = [("標準", "normal"), ("高画質（ファイルは大きめ）", "high"), ("軽い（ファイルは小さめ）", "light")]
 QUALITY_ARGS = {
     "normal": ["-preset", "veryfast", "-crf", "20"],
@@ -133,6 +140,8 @@ class Clip:
     motion: str = "auto"
     caption: str = ""
     kind: str = "image"      # image / title / ending
+    transition: str = ""     # この画像のあとの切り替え（空なら全体の設定）
+    narration: str = ""      # ナレーション（VOICEVOXで読み上げる文）
 
 
 @dataclass
@@ -154,6 +163,14 @@ class Settings:
     ending_text: str = ""
     title_sec: float = 3.0
     title_bg: str = "photo"
+    caption_anim: str = "none"
+    narration_caption: bool = True
+    voice_speaker: int = 3
+    voice_char: str = "ずんだもん"
+    voice_style: str = "ノーマル"
+    voice_speed: float = 1.0
+    voice_volume: int = 100
+    voice_credit: bool = True
 
     @classmethod
     def from_dict(cls, d):
@@ -289,8 +306,8 @@ def wrap_text(text, font, draw, max_w):
     return lines or [""]
 
 
-def make_caption(text, W, H, font_path, s=None):
-    """字幕を作る。返り値は (画像, 貼る位置)。"""
+def make_caption(text, W, H, font_path, s=None, reveal=None):
+    """字幕を作る。返り値は (画像, 貼る位置)。reveal を指定すると、その文字数だけ表示する。"""
     if not text.strip():
         return None
     s = s or Settings()
@@ -318,9 +335,14 @@ def make_caption(text, W, H, font_path, s=None):
     d = ImageDraw.Draw(ov)
     sw = max(2, size // 12)
     y = pad
+    left = reveal
     for line in lines:
         tw = d.textlength(line, font=font)
         x = (W - tw) / 2
+        if left is not None:
+            if left <= 0:
+                break
+            line, left = line[:left], left - len(line)
         if shadow:
             d.text((x + 2, y + 2), line, font=font, fill=shadow)
         if stroke:
@@ -341,8 +363,14 @@ def make_caption(text, W, H, font_path, s=None):
 class ClipRenderer:
     """1枚の画像を、時間に合わせて動かしながら描く。"""
 
-    def __init__(self, clip, index, W, H, settings, font_path, image=None, quality=QUALITY):
+    def __init__(self, clip, index, W, H, settings, font_path, image=None, quality=QUALITY,
+                 caption_delay=0.0):
         self.W, self.H = W, H
+        self.s, self.font_path = settings, font_path
+        self.duration = clip.duration
+        self.caption_delay = caption_delay
+        self.anim = settings.caption_anim
+        self.cache = {}
         self.cw, self.ch = round(W * quality), round(H * quality)
         im = image if image is not None else load_image(clip.path, (self.cw, self.ch))
         self.canvas = make_canvas(im, self.cw, self.ch, settings.background)
@@ -350,14 +378,52 @@ class ClipRenderer:
         if m == "auto":
             m = AUTO_CHOICES[index % len(AUTO_CHOICES)]
         self.motion = m
-        self.caption = make_caption(clip.caption, W, H, font_path, settings)
+        text = clip.caption
+        if not text.strip() and settings.narration_caption and clip.narration.strip():
+            text = clip.narration
+        self.text = text
+        self.caption = make_caption(text, W, H, font_path, settings)
+
+    def _caption_at(self, t):
+        """時刻 t（画像が出てからの秒）の字幕。返り値 (画像, 位置) か None。"""
+        if not self.caption:
+            return None
+        if self.anim == "none":
+            return self.caption
+        t -= self.caption_delay
+        if t <= 0:
+            return None
+        if self.anim == "typewriter":
+            n = int(t * TYPE_SPEED) + 1
+            if n >= len(self.text):
+                return self.caption
+            if n not in self.cache:
+                self.cache = {k: v for k, v in self.cache.items() if k > n - 3}
+                self.cache[n] = make_caption(self.text, self.W, self.H, self.font_path, self.s, reveal=n)
+            return self.cache[n]
+        a = min(1.0, t / 0.5)
+        if a >= 1.0:
+            return self.caption
+        step = int(a * 16)
+        key = ("a", step)
+        if key not in self.cache:
+            ov, pos = self.caption
+            al = ov.getchannel("A").point(lambda v, f=step / 16: int(v * f))
+            ov2 = ov.copy()
+            ov2.putalpha(al)
+            self.cache[key] = ov2
+        ov, (x, y) = self.cache[key], self.caption[1]
+        if self.anim == "slide_up":
+            y += int((1 - ease(a)) * self.H * 0.04)
+        return ov, (x, y)
 
     def frame(self, p):
         rect = motion_rect(self.motion, p, self.cw, self.ch)
         f = self.canvas.transform((self.W, self.H), Image.Transform.EXTENT, rect,
                                   Image.Resampling.BILINEAR)
-        if self.caption:
-            ov, pos = self.caption
+        cap = self._caption_at(p * self.duration)
+        if cap:
+            ov, pos = cap
             f.paste(ov, pos, ov)
         return f
 
@@ -413,10 +479,11 @@ class TitleRenderer:
                                      Image.Resampling.BILINEAR)
 
 
-def make_renderer(clip, index, W, H, s, font_path, image=None, quality=QUALITY):
+def make_renderer(clip, index, W, H, s, font_path, image=None, quality=QUALITY, caption_delay=0.0):
     if clip.kind in ("title", "ending"):
         return TitleRenderer(clip, W, H, s, font_path, image=image)
-    return ClipRenderer(clip, index, W, H, s, font_path, image=image, quality=quality)
+    return ClipRenderer(clip, index, W, H, s, font_path, image=image, quality=quality,
+                        caption_delay=caption_delay)
 
 
 def timeline_clips(clips, s):
@@ -448,6 +515,14 @@ def transition_kind(s, k):
     return s.transition
 
 
+def boundary_kind(clips, i, s):
+    """i 番目から i+1 番目への切り替え方（画像ごとの指定があればそれ）。"""
+    c = clips[i]
+    if c.kind == "image" and c.transition:
+        return c.transition
+    return transition_kind(s, i)
+
+
 def wipe_mask(W, H, e, reverse=False):
     """左から右へ広がる、ふちがぼやけたマスク（白い所に次の画像が出る）。"""
     feather = max(2, W // 12)
@@ -465,6 +540,8 @@ def apply_transition(fa, fb, a, kind):
     W, H = fa.size
     a = min(max(a, 0.0), 1.0)
     e = ease(a)
+    if kind == "cut":
+        return fa if a < 0.5 else fb
     if kind in ("dip_black", "dip_white"):
         solid = Image.new("RGB", (W, H), (0, 0, 0) if kind == "dip_black" else (255, 255, 255))
         if a < 0.5:
@@ -660,19 +737,178 @@ def compose_frame(t, i, clips, starts, T, get, s):
     j = i + 1
     if T > 0 and j < len(clips) and t >= starts[j]:
         fj = get(j).frame((t - starts[j]) / clips[j].duration)
-        frame = apply_transition(frame, fj, (t - starts[j]) / T, transition_kind(s, i))
+        frame = apply_transition(frame, fj, (t - starts[j]) / T, boundary_kind(clips, i, s))
     return frame
 
 
 def build_timeline(clips, s):
     T = 0.0
-    if s.transition != "cut" and len(clips) > 1:
+    if len(clips) > 1 and any(boundary_kind(clips, i, s) != "cut" for i in range(len(clips) - 1)):
         T = min(s.transition_sec, min(c.duration for c in clips) * 0.5)
     starts, t = [], 0.0
     for c in clips:
         starts.append(t)
         t += c.duration - T
     return starts, T, t + T
+
+
+def make_credit(text, W, H, font_path):
+    """右上に小さく出すクレジット。"""
+    size = max(10, int(min(W, H) * 0.03))
+    try:
+        font = ImageFont.truetype(font_path, size) if font_path else ImageFont.load_default()
+    except Exception:
+        font = ImageFont.load_default()
+    d = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    tw = int(d.textlength(text, font=font))
+    pad = max(4, size // 3)
+    ov = Image.new("RGBA", (tw + pad * 2, size + pad * 2), (0, 0, 0, 110))
+    ImageDraw.Draw(ov).text((pad, pad - size * 0.1), text, font=font, fill=(255, 255, 255, 235))
+    m = int(min(W, H) * 0.03)
+    return ov, (W - ov.width - m, m)
+
+
+# ---- ナレーション（VOICEVOX）
+
+def voice_cache_dir():
+    d = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "tsumugi-mado", "voices")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _http(method, path, params=None, body=None, timeout=60):
+    import urllib.parse
+    import urllib.request
+    url = VOICEVOX_URL + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    data = None
+    headers = {}
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def voicevox_speakers(timeout=2):
+    """VOICEVOXの話者一覧 [(キャラ名, スタイル名, id)]。つながらなければ None。"""
+    try:
+        data = json.loads(_http("GET", "/speakers", timeout=timeout))
+    except Exception:
+        return None
+    out = []
+    for sp in data:
+        for st in sp.get("styles", []):
+            out.append((sp.get("name", ""), st.get("name", ""), int(st.get("id", 0))))
+    return out
+
+
+def voicevox_synth(text, speaker, speed=1.0):
+    """文を読み上げた WAV ファイルの場所を返す（同じ文は作り直さない）。"""
+    import hashlib
+    key = hashlib.sha1(f"{speaker}|{speed:.2f}|{text}".encode("utf-8")).hexdigest()[:20]
+    path = os.path.join(voice_cache_dir(), key + ".wav")
+    if os.path.exists(path) and os.path.getsize(path) > 44:
+        return path
+    try:
+        q = json.loads(_http("POST", "/audio_query", {"text": text, "speaker": speaker}))
+        q["speedScale"] = float(speed)
+        wav = _http("POST", "/synthesis", {"speaker": speaker}, body=q, timeout=120)
+    except Exception as e:
+        raise RuntimeError(
+            "VOICEVOX につながりませんでした。\nVOICEVOX のアプリ（またはエンジン）を起動してから、もう一度ためしてください。"
+            f"\n\n（くわしく：{e}）")
+    tmp = path + ".part"
+    with open(tmp, "wb") as fp:
+        fp.write(wav)
+    os.replace(tmp, path)
+    return path
+
+
+def wav_length(path):
+    import wave
+    try:
+        with wave.open(path, "rb") as w:
+            return w.getnframes() / float(w.getframerate())
+    except Exception:
+        return audio_duration(path) or 0.0
+
+
+def make_voices(clips, s, progress=None):
+    """ナレーションのある画像について {画像の番号: (WAVの場所, 長さ)} を作る。"""
+    out = {}
+    todo = [(i, c) for i, c in enumerate(clips) if c.narration.strip()]
+    for n, (i, c) in enumerate(todo):
+        if progress:
+            progress(n, len(todo))
+        pth = voicevox_synth(c.narration.strip(), s.voice_speaker, s.voice_speed)
+        out[i] = (pth, wav_length(pth))
+    return out
+
+
+def mix_audio(clips, s, voices, out_path):
+    """BGMとナレーションを混ぜた音声ファイルを作る。声の間はBGMを小さくする。
+    音が何もなければ False を返す。"""
+    if not s.bgm and not voices:
+        return False
+    tl = Timeline(clips, s, 16, 16, None)
+    args = [shutil.which("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error"]
+    filters = []
+    idx = 0
+    if s.bgm:
+        args += ["-stream_loop", "-1", "-i", s.bgm]
+        vol = max(0, s.bgm_volume) / 100.0
+        fade_st = max(0.0, tl.total - 2.0)
+        filters.append(f"[0:a]aresample=48000,aformat=channel_layouts=stereo,volume={vol:.2f},"
+                       f"afade=t=in:d=0.5,afade=t=out:st={fade_st:.3f}:d=2[bg]")
+        idx = 1
+    labels = []
+    vv = max(0, s.voice_volume) / 100.0
+    for i, (pth, _) in sorted(voices.items()):
+        k = tl.index.index(i)
+        ms = int(max(0.0, tl.voice_start(k)) * 1000)
+        args += ["-i", pth]
+        filters.append(f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,"
+                       f"adelay={ms}|{ms},volume={vv:.2f}[v{idx}]")
+        labels.append(f"[v{idx}]")
+        idx += 1
+    if labels:
+        if len(labels) > 1:
+            filters.append("".join(labels) + f"amix=inputs={len(labels)}:normalize=0:duration=longest[voice]")
+        else:
+            filters.append(labels[0] + "anull[voice]")
+    if s.bgm and labels:
+        filters.append("[voice]asplit=2[vo][sc]")
+        filters.append("[bg][sc]sidechaincompress=threshold=0.05:ratio=3:attack=20:release=600[bgd]")
+        filters.append("[bgd][vo]amix=inputs=2:normalize=0:duration=first[mix]")
+        last = "[mix]"
+    elif s.bgm:
+        last = "[bg]"
+    else:
+        last = "[voice]"
+    filters.append(f"{last}apad[out]")
+    args += ["-filter_complex", ";".join(filters), "-map", "[out]", "-t", f"{tl.total:.3f}",
+             "-ar", "48000", "-ac", "2", out_path]
+    r = subprocess.run(args, capture_output=True)
+    if r.returncode != 0:
+        raise RuntimeError("音声を作るときにエラーが出ました:\n" + r.stderr.decode("utf-8", "replace")[-1500:])
+    return True
+
+
+def narration_needs(clips, s, voices):
+    """声が入りきらない画像 {画像の番号: 必要な秒数}。"""
+    tl = Timeline(clips, s, 16, 16, None)
+    need = {}
+    for i, (_, L) in voices.items():
+        k = tl.index.index(i)
+        t_in = tl.T if k > 0 else 0.0
+        t_out = tl.T if k < len(tl.clips) - 1 else 0.0
+        req = t_in + VOICE_LEAD + L + VOICE_TAIL + t_out
+        if clips[i].duration < req - 0.01:
+            need[i] = round(req + 0.05, 1)
+    return need
 
 
 class Timeline:
@@ -687,14 +923,25 @@ class Timeline:
         self.quality = quality
         self.cache = {}
         self.black = Image.new("RGB", (W, H), (0, 0, 0))
+        self.credit = None
+        self.credit_from = self.total
+        if s.voice_credit and any(c.narration.strip() for c in clips):
+            self.credit = make_credit(f"VOICEVOX:{s.voice_char}", W, H, font_path)
+            img_ks = [k for k, i in enumerate(self.index) if i >= 0]
+            self.credit_from = self.starts[img_ks[-1]] if img_ks else 0.0
 
     def get(self, k):
         if k not in self.cache:
             c = self.clips[k]
             img = self.image_source(c.path) if (self.image_source and c.path) else None
             self.cache[k] = make_renderer(c, max(0, self.index[k]), self.W, self.H, self.s,
-                                          self.font_path, image=img, quality=self.quality)
+                                          self.font_path, image=img, quality=self.quality,
+                                          caption_delay=self.T if k > 0 else 0.0)
         return self.cache[k]
+
+    def voice_start(self, k):
+        """k 番目のナレーションを話し始める時刻。"""
+        return self.starts[k] + (self.T if k > 0 else 0.0) + VOICE_LEAD
 
     def frame(self, t, fps=30):
         t = min(max(t, 0.0), max(0.0, self.total - 1e-6))
@@ -702,6 +949,9 @@ class Timeline:
         for k in [k for k in self.cache if k < i - 1]:
             del self.cache[k]
         frame = compose_frame(t, i, self.clips, self.starts, self.T, self.get, self.s)
+        if self.credit and t >= self.credit_from:
+            ov, pos = self.credit
+            frame.paste(ov, pos, ov)
         if self.edge > 0:
             a = min(1.0, t / self.edge, (self.total - t - 1.0 / fps) / self.edge)
             if a < 1.0:
@@ -769,6 +1019,7 @@ def default_workers():
 
 def export_video(clips, s, out_path, progress_cb=None, is_cancelled=lambda: False, workers=None):
     """動画を書き出す本体（GUIなしでも使える）。"""
+    voices = make_voices(clips, s) if any(c.narration.strip() for c in clips) else {}
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg が見つかりません。\nsudo apt install ffmpeg でインストールしてください。")
@@ -825,16 +1076,12 @@ def export_video(clips, s, out_path, progress_cb=None, is_cancelled=lambda: Fals
         with open(lst, "w", encoding="utf-8") as fp:
             for pth in seg_paths:
                 fp.write("file '" + pth.replace("'", "'\\''") + "'\n")
+        mixed = os.path.join(tmpdir, "audio.wav")
+        has_audio = mix_audio(clips, s, voices or {}, mixed)
         cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst]
-        if s.bgm:
-            cmd += ["-stream_loop", "-1", "-i", s.bgm, "-map", "0:v", "-map", "1:a:0"]
-        cmd += ["-c:v", "copy"]
-        if s.bgm:
-            fade_st = max(0.0, total - 2.0)
-            vol = max(0, s.bgm_volume) / 100.0
-            cmd += ["-c:a", "aac", "-b:a", "192k",
-                    "-af", f"volume={vol:.2f},afade=t=in:d=0.5,afade=t=out:st={fade_st:.3f}:d=2"]
-        cmd += ["-t", f"{total:.3f}", "-movflags", "+faststart", out_path]
+        if has_audio:
+            cmd += ["-i", mixed, "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k"]
+        cmd += ["-c:v", "copy", "-t", f"{total:.3f}", "-movflags", "+faststart", out_path]
         r = subprocess.run(cmd, capture_output=True)
         if r.returncode != 0:
             raise RuntimeError("ffmpeg でエラーが出ました:\n" + r.stderr.decode("utf-8", "replace")[-1500:])
@@ -914,6 +1161,15 @@ def audio_duration(path):
         return float(out)
     except Exception:
         return None
+
+
+def scrolled(widget):
+    """中身が収まらないときにスクロールできるようにする。"""
+    sa = QScrollArea()
+    sa.setWidget(widget)
+    sa.setWidgetResizable(True)
+    sa.setFrameShape(QScrollArea.Shape.NoFrame)
+    return sa
 
 
 def pil_to_pixmap(im):
@@ -1006,6 +1262,14 @@ class MainWindow(QMainWindow):
         self.player = None
         self.audio_out = None
         self.audio_ok = None
+        self.thumb_cache = {}
+        self.undo_stack, self.redo_stack = [], []
+        self._last_state = None
+        self._restoring = False
+        self.snap_timer = QTimer(self, singleShot=True, interval=400)
+        self.snap_timer.timeout.connect(self._snapshot)
+        self.mix_dir = tempfile.mkdtemp(prefix="tsumugi_preview_")
+        self.mix_cache = (None, None)
 
         self.preview_timer = QTimer(self, singleShot=True, interval=150)
         self.preview_timer.timeout.connect(self.update_preview)
@@ -1024,6 +1288,7 @@ class MainWindow(QMainWindow):
         self.update_total()
         self._watch_changes()
         self.set_clean()
+        self._reset_history()
 
     # ---- 画面づくり
     def _build_ui(self):
@@ -1054,7 +1319,7 @@ class MainWindow(QMainWindow):
         rv = QVBoxLayout(right)
         self.preview = QLabel("画像を追加するとここに表示されます")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumSize(480, 270)
+        self.preview.setMinimumSize(400, 225)
         self.preview.setStyleSheet("background:#111; color:#aaa;")
         rv.addWidget(self.preview, 1)
         prow = QHBoxLayout()
@@ -1098,9 +1363,27 @@ class MainWindow(QMainWindow):
         self.caption.textChanged.connect(self.on_clip_edit)
         apply_all = QPushButton("この秒数と動きを全部の画像に適用")
         apply_all.clicked.connect(self.apply_all)
+        self.clip_trans = QComboBox()
+        self.clip_trans.addItem("全体の設定に合わせる", "")
+        for label, key in TRANSITIONS:
+            if key != "auto":
+                self.clip_trans.addItem(label, key)
+        self.clip_trans.setMaxVisibleItems(len(TRANSITIONS) + 1)
+        self.clip_trans.setToolTip("この画像から次の画像へ切り替わるときの効果")
+        self.clip_trans.currentIndexChanged.connect(self.on_clip_edit)
+        self.narration = QLineEdit()
+        self.narration.setPlaceholderText("ずんだもんが読み上げるセリフ（空なら読まない）")
+        self.narration.textChanged.connect(self.on_clip_edit)
+        self.listen_btn = QPushButton("▶ 声を聞く")
+        self.listen_btn.clicked.connect(self.play_voice)
+        nrow = QHBoxLayout()
+        nrow.addWidget(self.narration, 1)
+        nrow.addWidget(self.listen_btn)
         f1.addRow("表示する長さ", self.dur)
         f1.addRow("動き", self.motion)
+        f1.addRow("次への切り替え", self.clip_trans)
         f1.addRow("字幕", self.caption)
+        f1.addRow("ナレーション", nrow)
         f1.addRow(apply_all)
         self.date_btn = QPushButton("📅 撮影日を字幕に入れる")
         dm = QMenu(self.date_btn)
@@ -1143,7 +1426,7 @@ class MainWindow(QMainWindow):
         f2.addRow("切り替えの長さ", self.trans_sec)
         f2.addRow("余白の背景", self.bg)
         f2.addRow("", self.fade_edges)
-        tabs.addTab(tv, "動画")
+        tabs.addTab(scrolled(tv), "動画")
 
         # 字幕タブ
         tc = QWidget()
@@ -1161,10 +1444,14 @@ class MainWindow(QMainWindow):
         f3.addRow("位置", self.cap_pos)
         f3.addRow("大きさ", self.cap_size)
         f3.addRow("見た目", self.cap_style)
+        self.cap_anim = QComboBox()
+        for label, key in CAPTION_ANIMS:
+            self.cap_anim.addItem(label, key)
+        f3.addRow("出方", self.cap_anim)
         note = QLabel("字幕の文字は、上の「選んだ画像の設定」で画像ごとに入力します。")
         note.setWordWrap(True)
         f3.addRow(note)
-        tabs.addTab(tc, "字幕")
+        tabs.addTab(scrolled(tc), "字幕")
 
         # BGMタブ
         tb = QWidget()
@@ -1200,7 +1487,7 @@ class MainWindow(QMainWindow):
         f4.addRow(self.fit_btn)
         f4.addRow(self.bgm_len_label)
         self.bgm.textChanged.connect(self.on_bgm_changed)
-        tabs.addTab(tb, "BGM")
+        tabs.addTab(scrolled(tb), "BGM")
 
         # タイトルタブ
         tt = QWidget()
@@ -1230,14 +1517,67 @@ class MainWindow(QMainWindow):
         for w in (self.title_text, self.ending_text):
             w.textChanged.connect(self.update_total)
         self.title_sec.valueChanged.connect(self.update_total)
-        tabs.addTab(tt, "タイトル")
+        tabs.addTab(scrolled(tt), "タイトル")
+
+        # ナレーションタブ
+        tn = QWidget()
+        f6 = QFormLayout(tn)
+        vrow = QHBoxLayout()
+        self.vv_status = QLabel("VOICEVOX：まだ確かめていません")
+        self.vv_status.setWordWrap(True)
+        vv_check = QPushButton("つながるか確かめる")
+        vv_check.clicked.connect(lambda: self.refresh_speakers(quiet=False))
+        vrow.addWidget(self.vv_status, 1)
+        vrow.addWidget(vv_check)
+        self.speaker = QComboBox()
+        self.speaker.addItem("ずんだもん（ノーマル）", (3, "ずんだもん", "ノーマル"))
+        self.speaker.setMaxVisibleItems(20)
+        self.voice_speed = QDoubleSpinBox()
+        self.voice_speed.setRange(0.5, 2.0)
+        self.voice_speed.setSingleStep(0.1)
+        self.voice_speed.setValue(1.0)
+        self.voice_speed.setSuffix(" 倍")
+        vvol_row = QHBoxLayout()
+        self.voice_vol = QSlider(Qt.Orientation.Horizontal)
+        self.voice_vol.setRange(0, 200)
+        self.voice_vol.setValue(100)
+        self.voice_vol_label = QLabel("100%")
+        self.voice_vol_label.setMinimumWidth(48)
+        self.voice_vol.valueChanged.connect(lambda v: self.voice_vol_label.setText(f"{v}%"))
+        vvol_row.addWidget(self.voice_vol, 1)
+        vvol_row.addWidget(self.voice_vol_label)
+        self.narr_cap = QCheckBox("字幕が空の画像は、セリフを字幕にも出す")
+        self.narr_cap.setChecked(True)
+        self.voice_credit_cb = QCheckBox("最後の画像に「VOICEVOX:キャラ名」のクレジットを小さく出す")
+        self.voice_credit_cb.setChecked(True)
+        fitv = QPushButton("🗣 声を作って、表示秒数を声に合わせる")
+        fitv.clicked.connect(self.fit_to_voices)
+        f6.addRow(vrow)
+        f6.addRow("話者", self.speaker)
+        f6.addRow("話す速さ", self.voice_speed)
+        f6.addRow("声の音量", vvol_row)
+        f6.addRow(self.narr_cap)
+        f6.addRow(self.voice_credit_cb)
+        f6.addRow(fitv)
+        nnote = QLabel("先に VOICEVOX を起動しておいてください。セリフは画像ごとに「ナレーション」へ入れます。"
+                       "声の間は BGM が自動で少し小さくなります。VOICEVOX の声を使った動画にはクレジット表記が必要です。")
+        nnote.setWordWrap(True)
+        f6.addRow(nnote)
+        for w in (self.narr_cap, self.voice_credit_cb):
+            w.toggled.connect(self.schedule_preview)
+        self.speaker.currentIndexChanged.connect(self.schedule_preview)
+        tabs.addTab(scrolled(tn), "ナレーション")
+        self.speakers_loaded = False
+        tabs.currentChanged.connect(
+            lambda i: (not self.speakers_loaded and tabs.tabText(i) == "ナレーション")
+            and self.refresh_speakers(quiet=True))
         rv.addWidget(tabs)
 
         for w in (self.res, self.bg, self.cap_pos, self.cap_size, self.cap_style):
             w.currentIndexChanged.connect(self.schedule_preview)
+        self.tabs = tabs
+        tabs.setMinimumHeight(280)
         self.trans.currentIndexChanged.connect(self.update_total)
-        self.trans.currentIndexChanged.connect(
-            lambda *_: self.trans_sec.setEnabled(self.trans.currentData() != "cut"))
         self.trans.setMaxVisibleItems(len(TRANSITIONS))
         self.trans_sec.valueChanged.connect(self.update_total)
 
@@ -1261,7 +1601,7 @@ class MainWindow(QMainWindow):
 
         split.addWidget(right)
         split.setSizes([480, 720])
-        self.editors = [self.dur, self.motion, self.caption]
+        self.editors = [self.dur, self.motion, self.caption, self.clip_trans, self.narration, self.listen_btn]
         self.set_editors_enabled(False)
 
     def _build_menu(self):
@@ -1277,6 +1617,16 @@ class MainWindow(QMainWindow):
             a.setShortcut(key)
             a.triggered.connect(fn)
             m.addAction(a)
+        em = self.menuBar().addMenu("編集")
+        self.undo_act = QAction("元に戻す", self)
+        self.undo_act.setShortcuts(["Ctrl+Z"])
+        self.undo_act.triggered.connect(self.undo)
+        self.redo_act = QAction("やり直す", self)
+        self.redo_act.setShortcuts(["Ctrl+Y", "Ctrl+Shift+Z"])
+        self.redo_act.triggered.connect(self.redo)
+        em.addAction(self.undo_act)
+        em.addAction(self.redo_act)
+        self._update_undo_actions()
         h = self.menuBar().addMenu("ヘルプ")
         a = QAction("このソフトについて", self)
         a.triggered.connect(lambda: QMessageBox.about(
@@ -1289,17 +1639,25 @@ class MainWindow(QMainWindow):
     def _item_text(self, c):
         name = os.path.basename(c.path)
         sub = f"{c.duration:g}秒・{MOTION_LABEL.get(c.motion, c.motion)}"
+        if c.transition:
+            sub += f"・→{TRANSITION_LABEL.get(c.transition, c.transition)[:10]}"
         if c.caption:
             sub += f"・「{c.caption[:12]}」"
+        if c.narration.strip():
+            sub += f"・🗣{c.narration.strip()[:10]}"
         return f"{name}\n{sub}"
 
     def _thumb(self, path):
+        if path in self.thumb_cache:
+            return self.thumb_cache[path]
         try:
             im = load_image(path, (120, 120))
             im.thumbnail((224, 140))
-            return QIcon(pil_to_pixmap(im))
+            icon = QIcon(pil_to_pixmap(im))
         except Exception:
-            return QIcon()
+            icon = QIcon()
+        self.thumb_cache[path] = icon
+        return icon
 
     def _add_clip(self, c):
         it = QListWidgetItem(self._thumb(c.path), self._item_text(c))
@@ -1432,7 +1790,12 @@ class MainWindow(QMainWindow):
                         caption_pos=self.cap_pos.currentData(), caption_size=self.cap_size.currentData(),
                         caption_style=self.cap_style.currentData(), quality=self.quality.currentData(),
                         title_text=self.title_text.text(), ending_text=self.ending_text.text(),
-                        title_sec=self.title_sec.value(), title_bg=self.title_bg.currentData())
+                        title_sec=self.title_sec.value(), title_bg=self.title_bg.currentData(),
+                        caption_anim=self.cap_anim.currentData(),
+                        narration_caption=self.narr_cap.isChecked(),
+                        voice_speaker=self.speaker.currentData()[0], voice_char=self.speaker.currentData()[1],
+                        voice_style=self.speaker.currentData()[2], voice_speed=round(self.voice_speed.value(), 2),
+                        voice_volume=self.voice_vol.value(), voice_credit=self.voice_credit_cb.isChecked())
 
     def apply_settings(self, s):
         """Settings の内容を画面に反映する。"""
@@ -1440,7 +1803,7 @@ class MainWindow(QMainWindow):
                            (self.trans, s.transition), (self.bg, s.background),
                            (self.cap_pos, s.caption_pos), (self.cap_size, s.caption_size),
                            (self.cap_style, s.caption_style), (self.quality, s.quality),
-                           (self.title_bg, s.title_bg)]:
+                           (self.title_bg, s.title_bg), (self.cap_anim, s.caption_anim)]:
             i = combo.findData(val)
             if i >= 0:
                 combo.setCurrentIndex(i)
@@ -1451,6 +1814,15 @@ class MainWindow(QMainWindow):
         self.title_text.setText(s.title_text)
         self.ending_text.setText(s.ending_text)
         self.title_sec.setValue(s.title_sec)
+        self.narr_cap.setChecked(s.narration_caption)
+        self.voice_credit_cb.setChecked(s.voice_credit)
+        self.voice_speed.setValue(s.voice_speed)
+        self.voice_vol.setValue(int(s.voice_volume))
+        k = next((i for i in range(self.speaker.count()) if self.speaker.itemData(i)[0] == s.voice_speaker), -1)
+        if k < 0:
+            self.speaker.addItem(f"{s.voice_char}（{s.voice_style}）", (s.voice_speaker, s.voice_char, s.voice_style))
+            k = self.speaker.count() - 1
+        self.speaker.setCurrentIndex(k)
 
     # ---- 画像ごとの設定
     def set_editors_enabled(self, on):
@@ -1467,6 +1839,8 @@ class MainWindow(QMainWindow):
             self.dur.setValue(c.duration)
             self.motion.setCurrentIndex(max(0, self.motion.findData(c.motion)))
             self.caption.setText(c.caption)
+            self.clip_trans.setCurrentIndex(max(0, self.clip_trans.findData(c.transition)))
+            self.narration.setText(c.narration)
             for w in self.editors:
                 w.blockSignals(False)
         self.stop_play()
@@ -1482,6 +1856,10 @@ class MainWindow(QMainWindow):
                 d["motion"] = self.motion.currentData()
             elif sender is self.caption:
                 d["caption"] = self.caption.text()
+            elif sender is self.clip_trans:
+                d["transition"] = self.clip_trans.currentData()
+            elif sender is self.narration:
+                d["narration"] = self.narration.text()
             it.setData(Qt.ItemDataRole.UserRole, d)
             it.setText(self._item_text(Clip(**d)))
         self.update_total()
@@ -1590,6 +1968,101 @@ class MainWindow(QMainWindow):
         self.ending_text.textChanged.connect(self.mark_dirty)
         self.title_sec.valueChanged.connect(self.mark_dirty)
         self.title_bg.currentIndexChanged.connect(self.mark_dirty)
+        for w in (self.cap_anim, self.speaker):
+            w.currentIndexChanged.connect(self.mark_dirty)
+        for w in (self.narr_cap, self.voice_credit_cb):
+            w.toggled.connect(self.mark_dirty)
+        self.voice_speed.valueChanged.connect(self.mark_dirty)
+        self.voice_vol.valueChanged.connect(self.mark_dirty)
+        # 元に戻す用：変化があったら少し待ってから記録
+        for sig in (m.rowsInserted, m.rowsRemoved, m.rowsMoved, m.dataChanged):
+            sig.connect(self._schedule_snapshot)
+        for w in (self.res, self.fps, self.quality, self.trans, self.bg, self.cap_pos, self.cap_size,
+                  self.cap_style, self.title_bg, self.cap_anim, self.speaker):
+            w.currentIndexChanged.connect(self._schedule_snapshot)
+        for w in (self.trans_sec, self.bgm_vol, self.title_sec, self.voice_speed, self.voice_vol):
+            w.valueChanged.connect(self._schedule_snapshot)
+        for w in (self.fade_edges, self.narr_cap, self.voice_credit_cb):
+            w.toggled.connect(self._schedule_snapshot)
+        for w in (self.bgm, self.title_text, self.ending_text):
+            w.textChanged.connect(self._schedule_snapshot)
+
+    # ---- 元に戻す・やり直す
+    def _state(self):
+        clips = [self.list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.list.count())]
+        return json.dumps({"clips": clips, "settings": asdict(self.settings())},
+                          ensure_ascii=False, sort_keys=True)
+
+    def _schedule_snapshot(self, *_):
+        if not self._restoring:
+            self.snap_timer.start()
+
+    def _snapshot(self):
+        cur = self._state()
+        if self._last_state is None:
+            self._last_state = cur
+            return
+        if cur != self._last_state:
+            self.undo_stack.append(self._last_state)
+            del self.undo_stack[:-100]
+            self._last_state = cur
+            self.redo_stack.clear()
+        self._update_undo_actions()
+
+    def _reset_history(self):
+        self.snap_timer.stop()
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self._last_state = self._state()
+        self._update_undo_actions()
+
+    def _update_undo_actions(self):
+        if hasattr(self, "undo_act"):
+            self.undo_act.setEnabled(bool(self.undo_stack))
+            self.redo_act.setEnabled(bool(self.redo_stack))
+
+    def _flush_snapshot(self):
+        if self.snap_timer.isActive():
+            self.snap_timer.stop()
+            self._snapshot()
+
+    def undo(self):
+        self._flush_snapshot()
+        if not self.undo_stack:
+            return
+        self.redo_stack.append(self._last_state)
+        self._restore(self.undo_stack.pop())
+        self.status.setText("元に戻しました")
+
+    def redo(self):
+        self._flush_snapshot()
+        if not self.redo_stack:
+            return
+        self.undo_stack.append(self._last_state)
+        self._restore(self.redo_stack.pop())
+        self.status.setText("やり直しました")
+
+    def _restore(self, st):
+        self._restoring = True
+        self.stop_play()
+        try:
+            d = json.loads(st)
+            row = max(0, self.list.currentRow())
+            names = set(Clip.__dataclass_fields__)
+            self.list.clear()
+            for c in d.get("clips", []):
+                self._add_clip(Clip(**{k: v for k, v in c.items() if k in names}))
+            self.apply_settings(Settings.from_dict(d.get("settings", {})))
+            if self.list.count():
+                self.list.setCurrentRow(min(row, self.list.count() - 1))
+            self.update_total()
+            self.schedule_preview()
+        finally:
+            self._restoring = False
+            self.snap_timer.stop()
+        self._last_state = st
+        self.mark_dirty()
+        self._update_undo_actions()
 
     def mark_dirty(self, *_):
         if not self.dirty:
@@ -1788,10 +2261,10 @@ class MainWindow(QMainWindow):
             self.play_t0, self.play_start = t, time.time()
             self._audio_start(t)
 
-    def _audio_start(self, t):
-        path = self.bgm.text()
-        if not path or not HAS_AUDIO:
-            return
+    def _ensure_player(self):
+        """音を鳴らす準備。鳴らせない環境なら False。"""
+        if not HAS_AUDIO:
+            return False
         if self.audio_ok is None:
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
@@ -1799,23 +2272,154 @@ class MainWindow(QMainWindow):
             finally:
                 QApplication.restoreOverrideCursor()
         if not self.audio_ok:
-            self.status.setText("この環境では音を鳴らせないため、プレビューは音なしで再生します（書き出す動画にはBGMが入ります）")
-            return
-        try:
-            if self.player is None:
+            self.status.setText("この環境では音を鳴らせないため、プレビューは音なしです（書き出す動画には音が入ります）")
+            return False
+        if self.player is None:
+            try:
                 self.audio_out = QAudioOutput(self)
                 self.player = QMediaPlayer(self)
                 self.player.setAudioOutput(self.audio_out)
-                self.player.setLoops(QMediaPlayer.Loops.Infinite)
+            except Exception:
+                self.audio_ok = False
+                return False
+        return True
+
+    def _make_voices_busy(self, clips, s):
+        """VOICEVOXで声を作る（作っている間は状況を表示）。"""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            def prog(n, total):
+                self.status.setText(f"ずんだもんの声を作っています… {n + 1}/{total}")
+                QApplication.processEvents()
+            v = make_voices(clips, s, prog)
+            self.status.setText("")
+            return v
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _preview_audio(self):
+        """全体プレビューで流す音。(ファイル, くり返すか)。無ければ (None, False)。"""
+        clips, s = self.clips(), self.settings()
+        if any(c.narration.strip() for c in clips):
+            sig = json.dumps([asdict(s), [asdict(c) for c in clips]], ensure_ascii=False)
+            if self.mix_cache[0] == sig and os.path.exists(self.mix_cache[1]):
+                return self.mix_cache[1], False
+            try:
+                voices = self._make_voices_busy(clips, s)
+                out = os.path.join(self.mix_dir, f"mix{int(time.time() * 1000)}.wav")
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    mix_audio(clips, s, voices, out)
+                finally:
+                    QApplication.restoreOverrideCursor()
+                self.mix_cache = (sig, out)
+                return out, False
+            except Exception as e:
+                self.status.setText("声を作れなかったので、BGMだけで再生します（VOICEVOXは起動していますか？）")
+                print(e, file=sys.stderr)
+        if s.bgm:
+            return s.bgm, True
+        return None, False
+
+    def _audio_start(self, t):
+        clips = self.clips()
+        if not self.bgm.text() and not any(c.narration.strip() for c in clips):
+            return
+        if not self._ensure_player():
+            return
+        path, loop = self._preview_audio()
+        if not path:
+            return
+        try:
+            self.player.setLoops(QMediaPlayer.Loops.Infinite if loop else QMediaPlayer.Loops.Once)
             if self.player.source() != QUrl.fromLocalFile(path):
                 self.player.setSource(QUrl.fromLocalFile(path))
-            self.audio_out.setVolume(min(1.0, self.bgm_vol.value() / 100.0))
-            L = self.bgm_len or 0
+            self.audio_out.setVolume(min(1.0, self.bgm_vol.value() / 100.0) if loop else 1.0)
+            L = (self.bgm_len or 0) if loop else 0
             pos = (t % L) if L else t
             self.player.setPosition(int(pos * 1000))
             self.player.play()
         except Exception:
             pass
+
+    def play_voice(self):
+        """選んだ画像のセリフを読み上げて聞く。"""
+        text = self.narration.text().strip()
+        if not text:
+            QMessageBox.information(self, APP_NAME, "「ナレーション」にセリフを入れてください。")
+            return
+        s = self.settings()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            path = voicevox_synth(text, s.voice_speaker, s.voice_speed)
+        except RuntimeError as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, APP_NAME, str(e))
+            return
+        QApplication.restoreOverrideCursor()
+        self.stop_play()
+        if not self._ensure_player():
+            return
+        self.player.setLoops(QMediaPlayer.Loops.Once)
+        self.player.setSource(QUrl.fromLocalFile(path))
+        self.audio_out.setVolume(min(1.0, s.voice_volume / 100.0))
+        self.player.setPosition(0)
+        self.player.play()
+
+    def refresh_speakers(self, quiet=True):
+        sp = voicevox_speakers()
+        if sp is None:
+            self.vv_status.setText("VOICEVOX：つながりません（VOICEVOX を起動してから「つながるか確かめる」を押してください）")
+            if not quiet:
+                QMessageBox.information(self, APP_NAME, "VOICEVOX につながりませんでした。\nVOICEVOX のアプリを起動してから、もう一度ためしてください。")
+            return
+        cur = self.speaker.currentData()
+        self.speaker.blockSignals(True)
+        self.speaker.clear()
+        for char, style, sid in sp:
+            self.speaker.addItem(f"{char}（{style}）", (sid, char, style))
+        k = next((i for i in range(self.speaker.count()) if self.speaker.itemData(i)[0] == cur[0]), 0)
+        self.speaker.setCurrentIndex(k)
+        self.speaker.blockSignals(False)
+        self.speakers_loaded = True
+        self.vv_status.setText(f"VOICEVOX：つながりました（声 {len(sp)} 種類）")
+
+    def _apply_needs(self, need):
+        for i, D in need.items():
+            it = self.list.item(i)
+            d = it.data(Qt.ItemDataRole.UserRole)
+            d["duration"] = min(60.0, D)
+            it.setData(Qt.ItemDataRole.UserRole, d)
+            it.setText(self._item_text(Clip(**d)))
+        self.on_selection_changed()
+        self.update_total()
+
+    def _fit_voices(self, voices):
+        """声が入りきらない画像の秒数をのばす。のばした枚数を返す。"""
+        changed = set()
+        for _ in range(4):           # 切り替えの長さが変わることがあるので数回くり返す
+            need = narration_needs(self.clips(), self.settings(), voices)
+            if not need:
+                break
+            changed |= set(need)
+            self._apply_needs(need)
+        return len(changed)
+
+    def fit_to_voices(self):
+        clips = self.clips()
+        if not any(c.narration.strip() for c in clips):
+            QMessageBox.information(self, APP_NAME, "セリフ（ナレーション）が入っている画像がありません。")
+            return
+        try:
+            voices = self._make_voices_busy(clips, self.settings())
+        except RuntimeError as e:
+            QMessageBox.warning(self, APP_NAME, str(e))
+            return
+        n = self._fit_voices(voices)
+        if n:
+            QMessageBox.information(self, APP_NAME, f"{n} 枚の表示秒数を、声の長さに合わせてのばしました。")
+        else:
+            QMessageBox.information(self, APP_NAME, "すべての画像で、声が表示時間の中に入っています。")
 
     def _audio_stop(self):
         if self.player is not None:
@@ -1874,6 +2478,26 @@ class MainWindow(QMainWindow):
         if not shutil.which("ffmpeg"):
             QMessageBox.warning(self, APP_NAME, "ffmpeg が見つかりません。\n端末で次を実行してください：\n\nsudo apt install ffmpeg")
             return
+        if any(c.narration.strip() for c in clips):
+            try:
+                voices = self._make_voices_busy(clips, self.settings())
+            except RuntimeError as e:
+                QMessageBox.warning(self, APP_NAME, str(e))
+                return
+            need = narration_needs(clips, self.settings(), voices)
+            if need:
+                box = QMessageBox(self)
+                box.setWindowTitle(APP_NAME)
+                box.setText(f"声が画像の表示時間に入りきらない画像が {len(need)} 枚あります。\n表示秒数を声に合わせてのばしますか？")
+                b_fit = box.addButton("のばしてから書き出す", QMessageBox.ButtonRole.AcceptRole)
+                b_keep = box.addButton("このまま書き出す", QMessageBox.ButtonRole.DestructiveRole)
+                box.addButton("キャンセル", QMessageBox.ButtonRole.RejectRole)
+                box.exec()
+                if box.clickedButton() is b_fit:
+                    self._fit_voices(voices)
+                    clips = self.clips()
+                elif box.clickedButton() is not b_keep:
+                    return
         folder = self.prefs.value("last_video_dir", os.path.expanduser("~/Videos"))
         if not os.path.isdir(folder):
             folder = os.path.expanduser("~")
@@ -1976,6 +2600,7 @@ class MainWindow(QMainWindow):
         self.update_total()
         self.update_preview()
         self.set_clean()
+        self._reset_history()
 
     def open_project(self):
         if not self.maybe_save():
@@ -2009,6 +2634,7 @@ class MainWindow(QMainWindow):
         self.project_path = f
         self.prefs.setValue("last_project_dir", os.path.dirname(f))
         self.set_clean()
+        self._reset_history()
         if missing:
             QMessageBox.information(self, APP_NAME, "見つからない画像がありました：\n" + "\n".join(missing[:10]))
 
@@ -2023,6 +2649,7 @@ class MainWindow(QMainWindow):
             e.ignore()
             return
         self.save_prefs()
+        shutil.rmtree(self.mix_dir, ignore_errors=True)
         e.accept()
 
 
